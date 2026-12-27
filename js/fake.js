@@ -15,6 +15,9 @@ export function fakeAngle(tSec) {
   return 20 + 15 * Math.sin((2 * Math.PI * tSec) / 20);
 }
 
+/** "바른 자세 재기" 화면에서 쓰는 가짜 각도: 똑바로 앉은 것처럼 계속 5° */
+export const FAKE_UPRIGHT = 5;
+
 /** 40초마다 2초씩(36~38초) 귀가 가려진 것처럼 만든다 → "측정 불가" 확인용 */
 export function fakeHidden(tSec) {
   const s = tSec % 40;
@@ -26,17 +29,18 @@ export function fakeHidden(tSec) {
  * 오른쪽은 좌표를 조금 다르게 하고 visibility를 출렁이게 해서,
  * 측정 중에 잰 쪽이 바뀌면 각도가 튀어 바로 드러나게 했다.
  */
-export function fakeLandmarks(tSec, width = FAKE_WIDTH, height = FAKE_HEIGHT) {
+export function fakeLandmarks(tSec, width = FAKE_WIDTH, height = FAKE_HEIGHT, upright = false) {
   const list = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, z: 0, visibility: 0 }));
-  const r = (fakeAngle(tSec) * Math.PI) / 180;
+  const r = ((upright ? FAKE_UPRIGHT : fakeAngle(tSec)) * Math.PI) / 180;
   const neck = height * 0.3; // 어깨~귀 거리 (픽셀)
   const shoulder = { x: width * 0.45, y: height * 0.75 };
   const ear = { x: shoulder.x + neck * Math.sin(r), y: shoulder.y - neck * Math.cos(r) };
   const put = (index, p, visibility) => {
     list[index] = { x: p.x / width, y: p.y / height, z: 0, visibility }; // MediaPipe처럼 0~1 비율로
   };
-  const leftVis = fakeHidden(tSec) ? 0.2 : 0.94;
-  const rightVis = fakeHidden(tSec) ? 0.2 : 0.9 + 0.06 * Math.sin((2 * Math.PI * tSec) / 7);
+  const hidden = !upright && fakeHidden(tSec);
+  const leftVis = hidden ? 0.2 : 0.94;
+  const rightVis = hidden ? 0.2 : 0.9 + 0.06 * Math.sin((2 * Math.PI * tSec) / 7);
   put(LM.LEFT_EAR, ear, leftVis);
   put(LM.LEFT_SHOULDER, shoulder, 0.94);
   put(LM.RIGHT_EAR, { x: ear.x + 40, y: ear.y }, rightVis);

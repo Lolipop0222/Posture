@@ -8,10 +8,14 @@ import { fakeLandmarks, drawFakeScene, FAKE_WIDTH, FAKE_HEIGHT } from "./fake.js
 import { startTilt, currentTilt, tiltMessage } from "./tilt.js";
 import { evalQuadratic } from "./quadfit.js";
 import {
-  summarize, AlertTracker, meanAbsError, analyzeStand, round1, LOW_TRUST_PCT,
-  sessionCsv, sessionsSummaryCsv, verifyCsv, standCsv,
+  summarize, meanAbsError, analyzeStand, round1, LOW_TRUST_PCT,
+  sessionCsv, verifyCsv, standCsv,
   tiltLabel, sideLabel,
 } from "./stats.js";
+import {
+  SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, bookLabel, alertLabel,
+  experimentCsv, experimentSummaryCsv, DEFAULT_EXTRA_DEG, RETRY_PCT,
+} from "./experiment.js";
 import * as store from "./storage.js";
 import {
   loadPose, detect, startCamera, stopCamera, cameraIsOn, cameraErrorMessage, MODELS, loadedModel,
@@ -140,6 +144,7 @@ function go(name) {
   if (name === "home") return goHome();
   if (name === "verify") return openVerify();
   if (name === "history") return openHistory();
+  if (name === "session-setup") return openExperimentSetup();
   show(name);
 }
 
@@ -166,7 +171,7 @@ const source = {
   ready: () => testMode || (video.readyState >= 2 && video.videoWidth > 0),
   width: () => (testMode ? FAKE_WIDTH : video.videoWidth),
   height: () => (testMode ? FAKE_HEIGHT : video.videoHeight),
-  landmarks: () => (testMode ? fakeLandmarks(fakeSeconds()) : detect(video)),
+  landmarks: () => (testMode ? fakeLandmarks(fakeSeconds(), FAKE_WIDTH, FAKE_HEIGHT, currentScreen === "baseline") : detect(video)),
   mirrored: () => !testMode && settings.facing === "user",
 };
 
@@ -403,7 +408,7 @@ document.addEventListener("visibilitychange", () => {
   if (cameraIsOn()) video.play().catch(() => {});
 });
 
-// 알림 소리 (설정에서 켰을 때만)
+// 알림 소리: 짧고(0.35초) 작게. 브라우저는 버튼을 누른 순간에만 소리를 켤 수 있게 해 준다
 let audioCtx = null;
 function prepareSound() {
   try {
@@ -416,6 +421,7 @@ function prepareSound() {
 function beep() {
   if (!audioCtx) return;
   try {
+    audioCtx.resume?.(); // 다른 앱에 다녀오면 소리가 멈춰 있을 수 있다
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.frequency.value = 660;
@@ -467,10 +473,12 @@ $("prep-flip").addEventListener("click", () => {
 // ---------------- 측정 ----------------
 
 /**
- * 측정을 진행한다. 세션 모드와 독서대 추천 모드가 같이 쓴다.
- * @param {{durationSec:number, threshold:number, alertOn:boolean, holdSec?:number, sound?:boolean, label:string}} opt
- * @returns {Promise<{records:Array, alertCount:number, startedAt:string, tiltMode:string, resolution:string, model:string}>}
- *   records의 한 줄 = [경과 시간(초), 목 각도 또는 null, 측정 가능 1/0, 알림 표시 1/0, 카메라 기울기 또는 null]
+ * 측정을 진행한다. 실험 측정과 각도 추천이 같이 쓴다.
+ * 화면에는 "측정 중"과 남은 시간만 보여 준다 (참여자에게 각도가 피드백으로 가지 않게).
+ * @param {{durationSec:number, threshold:number, alertOn:boolean, label?:string,
+ *          onSave?:(result:object)=>void}} opt onSave: 5초마다, 그리고 화면을 떠날 때 불린다 (중간 저장)
+ * @returns {Promise<{records:Array, stats:object, startedAt:string, tiltMode:string, resolution:string, model:string, side:string}>}
+ *   records의 한 줄 = [경과 시간(초), 목 각도 또는 null, 측정 가능 1/0, 기준 초과 1/0, 알림 1/0, 카메라 기울기 또는 null]
  */
 function runMeasurement(opt) {
   return new Promise((resolve) => {
@@ -478,22 +486,18 @@ function runMeasurement(opt) {
     const startMs = Date.now();
     const records = [];
     const average = new MovingAverage(1000);                 // 최근 1초 평균
-    const tracker = opt.alertOn ? new AlertTracker(opt.threshold, opt.holdSec) : null;
-    const newBucket = () => ({ frames: 0, angles: [], tilts: [] });
+    const tracker = new SlouchTracker(opt.threshold, opt.alertOn);
+    const newBucket = () => ({ frames: 0, angles: [], tilts: [], alert: false });
     let bucket = newBucket();                                // 지금 1초 동안 모은 프레임
     const tiltSeen = {};                                     // 기울기 상태별 프레임 수 (보정을 했는지 기록용)
 
-    $("m-label").textContent = opt.label;
-    $("m-angle-box").hidden = !opt.alertOn; // 알림 OFF에서는 실시간 각도를 보여 주지 않는다
-    $("m-angle").textContent = "–";
-    $("m-threshold").textContent = opt.threshold;
+    $("m-label").textContent = opt.label ?? "";
     $("m-remaining").textContent = mmss(opt.durationSec);
-    $("m-detect").textContent = "";
     setAlert(false);
     show("measuring");
     wakeOn();
 
-    // 프레임마다(약 0.1초마다): 값 모으기 + 알림 판정
+    // 프레임마다(약 0.1초마다): 값 모으기 + 숙임·알림 판정
     frameHandler = (m, now, t) => {
       bucket.frames += 1;
       tiltSeen[t.status] = (tiltSeen[t.status] ?? 0) + 1;
@@ -502,34 +506,48 @@ function runMeasurement(opt) {
         bucket.angles.push(m.angle);
         average.add(now, m.angle);
       }
-      const smooth = average.value(now); // 최근 1초에 잰 값이 하나도 없으면 null
-      $("m-detect").textContent = m.ok ? "자세 인식 중" : `측정 불가 — ${m.reason}`;
-      if (tracker) {
-        const was = tracker.showing;
-        const showing = tracker.update(now, smooth);
-        if (showing !== was) setAlert(showing);
-        if (showing && !was && opt.sound) beep();
-        $("m-angle").textContent = smooth == null ? "–" : Math.round(smooth);
-      }
+      // 최근 1초에 잰 값이 하나도 없으면 null(측정 불가)
+      const { showing, ring } = tracker.update(now, average.value(now));
+      setAlert(showing);
+      if (ring) beep();
+      if (showing) bucket.alert = true;
     };
 
-    // 1초가 지날 때마다 기록 한 줄을 남긴다
+    // 1초가 지날 때마다 기록 한 줄을 남긴다 (프레임 수가 아니라 실제 시각으로 센다)
     function closeSecond() {
       // 그 1초 동안 본 프레임의 절반 이상에서 귀·어깨가 보였을 때만 "측정 가능"
-      const validFrames = bucket.angles.length;
-      const valid = validFrames > 0 && validFrames * 2 >= bucket.frames;
-      // 그 1초의 대표값 = 중앙값 (팔이 얼굴을 지나가는 순간처럼 한두 번 튄 값에 흔들리지 않게)
-      const angle = valid ? round1(median(bucket.angles)) : null;
+      const n = bucket.angles.length;
+      const valid = n > 0 && n * 2 >= bucket.frames;
+      const angle = valid ? round1(bucket.angles.reduce((sum, v) => sum + v, 0) / n) : null; // 그 1초의 평균
+      const over = valid && angle > opt.threshold;
       const tilt = bucket.tilts.length ? round1(median(bucket.tilts)) : null;
-      records.push([records.length + 1, angle, valid ? 1 : 0, tracker?.showing ? 1 : 0, tilt]);
+      records.push([records.length + 1, angle, valid ? 1 : 0, over ? 1 : 0, bucket.alert ? 1 : 0, tilt]);
       bucket = newBucket();
     }
+
+    const resultSoFar = () => ({
+      records,
+      stats: tracker.stats(),
+      startedAt,
+      tiltMode: tiltModeOf(tiltSeen),
+      resolution: `${source.width()}×${source.height()}`,
+      model: testMode ? "가짜 데이터" : MODELS[loadedModel()]?.label ?? "",
+      side: sideLock.side,
+    });
+
+    let savedAt = 0;
+    const saveNow = () => {
+      if (!records.length) return;
+      savedAt = records.length;
+      opt.onSave?.(resultSoFar());
+    };
 
     const timer = setInterval(() => {
       const elapsed = Math.floor((Date.now() - startMs) / 1000);
       while (records.length < Math.min(elapsed, opt.durationSec)) closeSecond();
       $("m-remaining").textContent = mmss(Math.max(0, opt.durationSec - records.length));
-      if (records.length >= opt.durationSec) finish(); // 정해진 시간이 되면 자동 종료
+      if (records.length >= opt.durationSec) return finish(); // 정해진 시간이 되면 자동 종료
+      if (records.length - savedAt >= SAVE_EVERY_SEC) saveNow();
     }, 200);
 
     function finish() {
@@ -538,19 +556,18 @@ function runMeasurement(opt) {
       measuring = null;
       setAlert(false);
       wakeOff();
-      resolve({
-        records,
-        alertCount: tracker?.count ?? 0,
-        startedAt,
-        tiltMode: tiltModeOf(tiltSeen),
-        resolution: `${source.width()}×${source.height()}`,
-        model: testMode ? "가짜 데이터" : MODELS[loadedModel()]?.label ?? "",
-        side: sideLock.side,
-      });
+      resolve(resultSoFar());
     }
-    measuring = { finish };
+    measuring = { finish, saveNow };
   });
 }
+
+const SAVE_EVERY_SEC = 5; // 측정 중 중간 저장 간격
+// 다른 앱으로 가거나 창을 닫는 순간에도 바로 저장한다
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") measuring?.saveNow();
+});
+window.addEventListener("pagehide", () => measuring?.saveNow());
 
 /** 측정 동안 기울기 보정을 어떻게 했는지 한 단어로 (CSV 기록용) */
 function tiltModeOf(seen) {
@@ -561,19 +578,25 @@ function tiltModeOf(seen) {
   return seen.on ? "mixed" : kinds.sort((a, b) => seen[b] - seen[a])[0];
 }
 
-// ---------------- 기준 자세 재기 (10초) ----------------
+// ---------------- 바른 자세 재기 (10초) ----------------
 
 const BASELINE_SEC = 10;
-let baselineControl = null; // 실패 화면의 "다시 재기"/"건너뛰기" 버튼이 부를 함수들
+let baselineControl = null; // 실패 화면의 버튼들이 부를 함수들
 
 /**
- * 똑바로 앉은 자세를 10초 동안 재서 그 중앙값을 돌려준다.
- * 귀·어깨가 잘 안 보여 실패하면 다시 재거나 건너뛸 수 있다.
- * @returns {Promise<number|null>} 기준 자세 목 각도. 건너뛰면 null
+ * 바르게 앉은 자세를 10초 동안 재서 그 평균을 돌려준다.
+ * @param {{canSkip:boolean}} opt canSkip: 재지 않고 넘어갈 수 있는가 (각도 추천에서만)
+ * @returns {Promise<{angle:number} | {skipped:true} | {back:true}>} back = 카메라를 다시 맞추러 가기
  */
-function runBaseline() {
+function runBaseline({ canSkip }) {
   return new Promise((resolve) => {
     let timer = null;
+    const done = (result) => {
+      clearInterval(timer);
+      frameHandler = null;
+      baselineControl = null;
+      resolve(result);
+    };
     const begin = () => {
       const angles = [];
       let frames = 0;
@@ -594,24 +617,16 @@ function runBaseline() {
         frameHandler = null;
         // 프레임의 절반 이상에서 보였고, 10프레임(약 1초) 이상 모였을 때만 믿는다
         if (angles.length >= 10 && angles.length * 2 >= frames) {
-          baselineControl = null;
-          resolve(round1(median(angles)));
-        } else {
-          const seen = frames ? Math.round((angles.length / frames) * 100) : 0;
-          $("b-fail-text").textContent = `귀와 어깨가 잘 보이지 않아서(측정 가능 ${seen}%) 기준 자세를 재지 못했어요. 카메라 위치를 확인하고 다시 재 주세요.`;
-          $("b-fail").hidden = false;
+          return done({ angle: round1(angles.reduce((sum, v) => sum + v, 0) / angles.length) });
         }
+        const seen = frames ? Math.round((angles.length / frames) * 100) : 0;
+        $("b-fail-text").textContent = `귀와 어깨가 잘 보이지 않아서(측정 가능 ${seen}%) 바른 자세를 재지 못했어요. 카메라 위치를 확인하고 다시 재 주세요.`;
+        $("b-fail").hidden = false;
       }, 200);
     };
-    baselineControl = {
-      retry: begin,
-      skip: () => {
-        clearInterval(timer);
-        frameHandler = null;
-        baselineControl = null;
-        resolve(null);
-      },
-    };
+    baselineControl = { retry: begin, skip: () => done({ skipped: true }), back: () => done({ back: true }) };
+    $("b-skip").hidden = !canSkip;
+    $("b-back").hidden = canSkip;
     show("baseline");
     wakeOn();
     begin();
@@ -619,6 +634,7 @@ function runBaseline() {
 }
 $("b-retry").addEventListener("click", () => baselineControl?.retry());
 $("b-skip").addEventListener("click", () => baselineControl?.skip());
+$("b-back").addEventListener("click", () => baselineControl?.back());
 
 function setAlert(on) {
   document.body.classList.toggle("alerting", on);
@@ -629,90 +645,192 @@ $("m-stop").addEventListener("click", () => {
   if (measuring && window.confirm("측정을 지금 끝낼까요? 지금까지의 기록은 저장돼요.")) measuring?.finish();
 });
 
-/** records([t, angle, valid, alert, tilt] 배열)를 summarize가 읽는 모양으로 바꾼다 */
-const asObjects = (records) =>
-  records.map(([t, angle, valid, alert, tilt]) => ({ t, angle, valid: !!valid, alert: !!alert, tilt: tilt ?? null }));
+/** 1초별 기록을 summarize(각도 추천용)가 읽는 모양으로 바꾼다 */
+const asObjects = (records) => records.map(([t, angle, valid, , , tilt]) => ({ t, angle, valid: !!valid, alert: false, tilt }));
 
-/** 세션을 목록 맨 앞에 저장한다. @returns {boolean} 브라우저에 저장됐는가 */
+/** 세션을 저장한다. 같은 id가 있으면 바꾸고, 없으면 목록 맨 앞에 넣는다. @returns {boolean} 브라우저에 저장됐는가 */
 function saveSession(session) {
-  return saveList("sessions", [session, ...getSessions()]);
+  const list = getSessions();
+  const at = list.findIndex((x) => x.id === session.id);
+  return saveList("sessions", at < 0 ? [session, ...list] : list.map((x, i) => (i === at ? session : x)));
 }
 
-// ---------------- 측정 세션 ----------------
+// ---------------- 실험 측정: 설정 ----------------
 
-const MODE_HINT = {
-  OFF: "참여자에게 피드백이 가지 않도록 실시간 각도를 보여 주지 않아요. '측정 중' 표시와 남은 시간만 보여요.",
-  ON: "기준 각도 이상이 이어지면 화면 테두리 색이 바뀌고 '고개를 들어 보세요'가 떠요. 자세가 돌아오면 사라져요.",
-};
-function syncModeOptions() {
-  const mode = document.querySelector('input[name="s-mode"]:checked').value;
-  $("s-on-options").hidden = mode !== "ON";
-  $("s-mode-hint").textContent = MODE_HINT[mode];
+const checkedValue = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
+/** 참여자 코드. "a"와 "A"를 다른 사람으로 보지 않게 대문자로 맞춘다 */
+const codeInput = () => $("s-code").value.trim().toUpperCase();
+
+/** 참여자별 바른 자세 각도와 추가 각도: { A: {upright, extra, measuredAt} } */
+const getPeople = () => store.load(keyOf("people"), {});
+const personOf = (code) => (Object.hasOwn(getPeople(), code) ? getPeople()[code] : null);
+const savePerson = (code, person) => store.save(keyOf("people"), { ...getPeople(), [code]: person });
+const experimentsOf = (code) => getSessions().filter((s) => s.kind === "exp" && s.code === code);
+
+/** 입력한 참여자에 맞춰 "바른 자세" 칸과 측정 번호를 바꾼다 */
+function syncPerson() {
+  const code = codeInput();
+  const person = code ? personOf(code) : null;
+  const done = experimentsOf(code).length;
+  $("s-redo-box").hidden = !person;
+  if (!person) $("s-redo").checked = false;
+  const fresh = !person || $("s-redo").checked;
+  $("s-extra").disabled = !fresh;
+  if (person && !fresh) $("s-extra").value = person.extra;
+  $("s-person").textContent = !person
+    ? "처음 측정하는 참여자는 시작하기 전에 바른 자세를 10초 재요. 숙임 기준 = 바른 자세 각도 + 추가 각도예요."
+    : fresh
+      ? "시작하기 전에 바른 자세를 다시 재서 새 기준을 만들어요."
+      : `저장된 바른 자세 ${person.upright}° + 추가 ${person.extra}° = 숙임 기준 ${slouchThreshold(person.upright, person.extra)}°. ${code}의 모든 측정에 이 기준을 써요.`;
+  $("s-redo-warn").hidden = !($("s-redo").checked && done);
+  $("s-redo-warn").textContent = `기준이 바뀌면 ${code}의 이전 측정 ${done}개와 비교할 수 없어요. 카메라를 잘못 맞췄을 때처럼 꼭 필요할 때만 다시 재고, 이전 측정도 다시 해 주세요.`;
 }
-for (const r of document.querySelectorAll('input[name="s-mode"]')) r.addEventListener("change", syncModeOptions);
-syncModeOptions();
+function syncRound() {
+  $("s-round").value = nextRound(getSessions(), codeInput());
+}
+function syncChoices() {
+  const stand = checkedValue("s-book") === "stand";
+  $("s-stand-box").hidden = !stand;
+  $("s-stand").required = stand;
+  $("s-stand").disabled = !stand; // 숨긴 칸 때문에 시작이 막히지 않게
+  const on = checkedValue("s-alert") === "on";
+  $("s-sound-box").hidden = !on;
+  $("s-alert-hint").textContent = on
+    ? "숙임 기준을 5초 넘게 넘으면 짧고 작은 소리와 화면으로 알려요. 다시 울리기까지 최소 15초예요. 각도는 보여 주지 않아요."
+    : "측정만 해요. 참여자에게는 '측정 중'과 남은 시간만 보이고, 숙임 횟수는 똑같이 기록해요.";
+}
+$("s-code").addEventListener("input", () => { $("s-redo").checked = false; $("s-extra").value = DEFAULT_EXTRA_DEG; syncPerson(); syncRound(); });
+$("s-redo").addEventListener("change", syncPerson);
+for (const radio of document.querySelectorAll('input[name="s-book"], input[name="s-alert"]')) radio.addEventListener("change", syncChoices);
+$("s-sound-test").addEventListener("click", () => { prepareSound(); beep(); });
+
+function openExperimentSetup() {
+  $("s-redo").checked = false;
+  syncPerson();
+  syncRound();
+  syncChoices();
+  show("session-setup");
+}
 
 $("form-session").addEventListener("submit", (e) => {
   e.preventDefault();
-  const mode = document.querySelector('input[name="s-mode"]:checked').value;
+  const code = codeInput();
+  if (!code) return;
   const cfg = {
-    code: $("s-code").value.trim(),
-    condition: $("s-condition").value.trim(),
-    mode,
-    threshold: numberFrom("s-threshold"),
-    holdSec: numberFrom("s-hold"),
+    id: newId(),
+    code,
+    standAngle: checkedValue("s-book") === "stand" ? numberFrom("s-stand") : null,
+    alertOn: checkedValue("s-alert") === "on",
+    round: numberFrom("s-round"),
     plannedSec: Math.max(1, Math.round(numberFrom("s-minutes") * 60)),
-    sound: mode === "ON" && $("s-sound").checked,
-    baseline: $("s-baseline").checked,
+    extra: numberFrom("s-extra"),
+    measureUpright: !personOf(code) || $("s-redo").checked,
   };
-  openPrep({
-    title: "카메라 맞추기",
-    instruction: null,
-    onStart: () => runSession(cfg),
-  });
+  prepareExperiment(cfg);
 });
 
-async function runSession(cfg) {
-  if (cfg.sound) prepareSound();
-  const baseline = cfg.baseline ? await runBaseline() : null;
+// ---------------- 실험 측정: 진행 ----------------
+
+function prepareExperiment(cfg) {
+  openPrep({
+    title: "카메라 맞추기",
+    instruction: cfg.standAngle == null ? "책을 책상에 평평하게 놓아 주세요" : `독서대를 ${cfg.standAngle}°로 맞춰 주세요`,
+    onStart: () => runExperiment(cfg),
+  });
+}
+
+async function runExperiment(cfg) {
+  if (cfg.alertOn) prepareSound(); // 버튼을 누른 순간에 불러야 소리가 난다
+  if (cfg.measureUpright) {
+    const result = await runBaseline({ canSkip: false });
+    if (result.back) {
+      wakeOff();
+      return prepareExperiment(cfg);
+    }
+    savePerson(cfg.code, { upright: result.angle, extra: cfg.extra, measuredAt: localStamp() });
+  }
+  const { upright, extra } = personOf(cfg.code);
+  const threshold = slouchThreshold(upright, extra);
+
+  /** 지금까지의 결과로 저장할 기록을 만든다 */
+  const toSession = (result) => ({
+    id: cfg.id, kind: "exp", code: cfg.code, standAngle: cfg.standAngle, alertOn: cfg.alertOn, round: cfg.round,
+    startedAt: result.startedAt, plannedSec: cfg.plannedSec, upright, extra, threshold,
+    ...measureInfo(result),
+    stats: result.stats,
+    summary: summarizeExperiment(result.records, result.stats),
+    discomfort: null,
+    records: result.records,
+  });
+
   const result = await runMeasurement({
     durationSec: cfg.plannedSec,
-    threshold: cfg.threshold,
-    alertOn: cfg.mode === "ON",
-    holdSec: cfg.holdSec,
-    sound: cfg.sound,
-    label: `${cfg.code} · ${cfg.condition} · 알림 ${cfg.mode}${baseline == null ? "" : " · 기준 자세 저장됨"}`,
+    threshold,
+    alertOn: cfg.alertOn,
+    onSave: (soFar) => store.save(keyOf("draft"), toSession(soFar)),
   });
   if (!result.records.length) return show("home"); // 1초도 안 돼 끝냈으면 저장하지 않는다
 
-  const session = {
-    id: newId(),
-    kind: "session",
-    startedAt: result.startedAt,
-    code: cfg.code,
-    condition: cfg.condition,
-    mode: cfg.mode,
-    threshold: cfg.threshold,
-    holdSec: cfg.holdSec,
-    plannedSec: cfg.plannedSec,
-    ...measureInfo(result),
-    summary: summarize(asObjects(result.records), cfg.threshold, result.alertCount, baseline),
-    records: result.records,
-  };
-  const saved = saveSession(session);
-  showSummary(session, saved);
+  const session = toSession(result);
+  const saved = saveSession(session); // 불편함 점수를 넣기 전에 먼저 저장한다
+  if (saved) store.save(keyOf("draft"), null);
+  askDiscomfort(session, (scored) => showSummary(scored, saved));
 }
+
+/**
+ * 측정 중에 앱이 닫혔으면 중간 저장본이 남아 있다 → 기록 목록으로 옮긴다.
+ * @returns {Array} 되살린 기록들
+ */
+function recoverDrafts() {
+  const found = [];
+  for (const prefix of ["", "test."]) {
+    const draft = store.load(`${prefix}draft`, null);
+    if (!draft?.records?.length) continue;
+    const list = store.load(`${prefix}sessions`, []);
+    // 이미 저장된 측정이면(끝난 뒤 닫힌 경우) 또 넣지 않는다
+    if (!list.some((s) => s.id === draft.id)) {
+      const session = { ...draft, interrupted: true };
+      if (!store.save(`${prefix}sessions`, [session, ...list])) continue;
+      found.push(session);
+    }
+    store.save(`${prefix}draft`, null);
+  }
+  return found;
+}
+
+// ---------------- 불편함 점수 ----------------
+
+let discomfortState = null; // { session, score, next }
+
+function askDiscomfort(session, next) {
+  discomfortState = { session, score: null, next };
+  $("d-title").textContent = `${session.code} · ${bookLabel(session)} · ${alertLabel(session)}`;
+  $("d-next").disabled = true;
+  for (const b of $("d-scores").querySelectorAll("button")) b.setAttribute("aria-checked", "false");
+  show("discomfort");
+}
+for (const b of $("d-scores").querySelectorAll("button")) {
+  b.setAttribute("role", "radio");
+  b.addEventListener("click", () => {
+    discomfortState.score = Number(b.dataset.score);
+    for (const other of $("d-scores").querySelectorAll("button")) other.setAttribute("aria-checked", String(other === b));
+    $("d-next").disabled = false;
+  });
+}
+$("d-next").addEventListener("click", () => {
+  const { session, score, next } = discomfortState;
+  const scored = { ...session, discomfort: score };
+  saveSession(scored);
+  next(scored);
+});
 
 /** 측정 방법 정보 (CSV에 남겨서 나중에 어떻게 쟀는지 알 수 있게) */
 function measureInfo(result) {
   return {
     ...testMark(), side: result.side,
-    tiltMode: result.tiltMode, model: result.model, resolution: result.resolution, secondStat: "median",
+    tiltMode: result.tiltMode, model: result.model, resolution: result.resolution, secondStat: "mean",
   };
 }
-
-/** "+3.2" / "−1.5" 처럼 부호를 붙인다 */
-const signed = (v) => (v == null ? "–" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v)}`);
 
 function tile(label, value, unit = "", sub = "") {
   const valueEl = el("div", { class: "value", text: value });
@@ -729,21 +847,20 @@ function showSummary(session, saved) {
   summarySession = session;
   const m = session.summary;
   $("sum-title").textContent =
-    `${session.code} · ${session.condition} · 알림 ${session.mode} · ${session.startedAt}` +
-    (session.tiltMode ? ` · 기울기 보정: ${tiltLabel(session.tiltMode)}` : "");
+    `${session.code} · ${bookLabel(session)} · ${alertLabel(session)} · ${session.round}번째 · ${session.startedAt}`;
   $("sum-tiles").replaceChildren(
     tile("평균 목 각도", m.meanAngle ?? "–", m.meanAngle == null ? "" : "°"),
-    tile(`기준(${session.threshold}°) 이상 시간`, m.overPct ?? "–", m.overPct == null ? "" : "%"),
-    tile("알림 횟수", session.mode === "ON" ? m.alertCount : "–", session.mode === "ON" ? "회" : "(알림 OFF)"),
-    tile("전체 측정 시간", mmss(m.totalSec)),
-    tile("유효 데이터 비율", m.validPct, "%"),
-    m.baseline == null
-      ? tile("기준 자세 대비", "–", "", "기준 자세를 재지 않았어요")
-      : tile("기준 자세 대비", signed(m.meanDelta), m.meanDelta == null ? "" : "°", `기준 자세 ${m.baseline}°보다 평균 이만큼 더 숙임`),
+    tile("기준을 넘은 시간", m.overPct ?? "–", m.overPct == null ? "" : "%", `숙임 기준 ${session.threshold}° (바른 자세 ${session.upright}° + ${session.extra}°)`),
+    tile("5초 넘게 숙인 횟수", m.slouchCount, "회"),
+    session.alertOn
+      ? tile("알림 뒤 고치기까지", m.meanFixSec ?? "–", m.meanFixSec == null ? "" : "초", `평균 · 알림 ${m.alertCount}회 중 ${m.fixedCount}회 고침`)
+      : tile("알림 뒤 고치기까지", "–", "", "알림 없음"),
+    tile("유효 데이터 비율", m.validPct, "%", `전체 ${mmss(m.totalSec)}`),
+    tile("목·어깨 불편함", session.discomfort ?? "–", session.discomfort == null ? "" : "점", "1 편함 ~ 5 매우 불편"),
   );
   const notes = [];
-  if (m.validPct < LOW_TRUST_PCT) {
-    notes.push(`유효 데이터 비율이 ${LOW_TRUST_PCT}%보다 낮아요. 귀와 어깨가 잘 보이게 카메라 위치를 바꿔 다시 측정하는 것을 권해요.`);
+  if (m.retry) {
+    notes.push(`다시 측정 권장: 유효 데이터가 ${RETRY_PCT}%보다 적어요. 귀와 어깨가 잘 보이게 카메라를 맞추고 다시 재 주세요.`);
   }
   if (!saved) notes.push("이 브라우저에 기록을 저장하지 못했어요. 지금 CSV를 내려받아 주세요.");
   $("sum-note").textContent = notes.join(" ");
@@ -755,6 +872,10 @@ function showSummary(session, saved) {
 const filePrefix = (x) => (x?.test ? "테스트_자세" : "자세");
 
 function downloadSession(s) {
+  if (s.kind === "exp") {
+    const name = fileSafe(s.code, bookLabel(s).replace(/[ °]/g, ""), alertLabel(s).replace(" ", ""), `${s.round}번째`);
+    return download(`${filePrefix(s)}_${name}_${stampForFile(s.startedAt)}.csv`, experimentCsv(s));
+  }
   download(`${filePrefix(s)}_${fileSafe(s.code, s.condition)}_${stampForFile(s.startedAt)}.csv`, sessionCsv(s));
 }
 $("sum-csv").addEventListener("click", () => summarySession && downloadSession(summarySession));
@@ -1093,7 +1214,9 @@ function standStep() {
     keepSide: run.baseline !== undefined, // 두 번째 각도부터는 같은 쪽을 계속 잰다
     onStart: async () => {
       // 기준 자세는 첫 측정 전에 한 번만 잰다 (같은 학생·같은 카메라 자리이므로 모든 각도에 같이 쓴다)
-      if (run.baseline === undefined) run.baseline = run.wantBaseline ? await runBaseline() : null;
+      if (run.baseline === undefined) {
+        run.baseline = run.wantBaseline ? (await runBaseline({ canSkip: true })).angle ?? null : null;
+      }
       if (standRun !== run) return;
       const result = await runMeasurement({
         durationSec: run.perSec,
@@ -1109,7 +1232,8 @@ function standStep() {
       saveSession({
         id: newId(), kind: "stand", startedAt: result.startedAt, code: run.code,
         condition: `독서대 ${angle}도 (추천 모드)`, mode: "OFF", threshold: run.threshold,
-        holdSec: null, plannedSec: run.perSec, ...measureInfo(result), summary, records: result.records,
+        holdSec: null, plannedSec: run.perSec, ...measureInfo(result), summary,
+        records: result.records.map(([t, a, valid, , , tilt]) => [t, a, valid, 0, tilt]),
       });
       run.model = result.model;
       run.pending = {
@@ -1390,14 +1514,27 @@ function openHistory() {
   show("history");
   const sessions = getSessions();
   $("h-sessions").replaceChildren(
-    ...sessions.map((s) =>
-      el("li", {}, [
-        el("div", {}, [`${s.code} · ${s.condition} · 알림 ${s.mode}`, testTag(s)]),
+    ...sessions.map((s) => {
+      const isExp = s.kind === "exp";
+      const tag = (on, text) => (on ? el("span", { class: "tag", text }) : null);
+      const title = isExp
+        ? `${s.code} · ${bookLabel(s)} · ${alertLabel(s)} · ${s.round}번째`
+        : `${s.code} · ${s.condition} · 알림 ${s.mode}`;
+      const m = s.summary;
+      const detail = isExp ? ` · 넘은 시간 ${pct(m.overPct)} · 5초 넘게 ${m.slouchCount}회` : "";
+      return el("li", {}, [
+        el("div", {}, [
+          title, testTag(s), tag(s.kind === "session", "예전 방식"), tag(s.interrupted, "중간에 끊김"), tag(isExp && m.retry, "다시 측정 권장"),
+        ]),
         el("div", {
           class: "meta",
-          text: `${s.startedAt} · ${mmss(s.summary.totalSec)} · 평균 ${deg(s.summary.meanAngle)} · 유효 ${pct(s.summary.validPct)}`,
+          text: `${s.startedAt} · ${mmss(m.totalSec)} · 평균 ${deg(m.meanAngle)}${detail} · 유효 ${pct(m.validPct)}`,
         }),
         el("div", { class: "row" }, [
+          isExp && el("button", { class: "btn small", type: "button", text: "결과 보기", onclick: () => showSummary(s, true) }),
+          isExp && s.discomfort == null && el("button", {
+            class: "btn small", type: "button", text: "불편함 점수 넣기", onclick: () => askDiscomfort(s, () => openHistory()),
+          }),
           el("button", { class: "btn small", type: "button", text: "CSV", onclick: () => downloadSession(s) }),
           el("button", {
             class: "btn small danger", type: "button", text: "지우기",
@@ -1408,10 +1545,10 @@ function openHistory() {
             },
           }),
         ]),
-      ]),
-    ),
+      ]);
+    }),
   );
-  if (!sessions.length) $("h-sessions").append(el("li", { class: "empty", text: "아직 측정한 세션이 없어요." }));
+  if (!sessions.length) $("h-sessions").append(el("li", { class: "empty", text: "아직 측정한 기록이 없어요." }));
 
   const stands = getStands();
   $("h-stands").replaceChildren(
@@ -1447,14 +1584,15 @@ function openHistory() {
 }
 
 $("h-summary-csv").addEventListener("click", () => {
-  const sessions = getSessions();
-  if (!sessions.length) return window.alert("아직 측정한 세션이 없어요.");
-  download(`${filePrefix(testMark())}_세션요약_${stampForFile(localStamp())}.csv`, sessionsSummaryCsv([...sessions].reverse()));
+  const sessions = getSessions().filter((s) => s.kind === "exp");
+  if (!sessions.length) return window.alert("아직 실험 측정 기록이 없어요.");
+  download(`${filePrefix(testMark())}_실험요약_${stampForFile(localStamp())}.csv`, experimentSummaryCsv([...sessions].reverse()));
 });
 $("h-clear").addEventListener("click", () => {
-  if (!window.confirm("측정 세션과 독서대 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
+  if (!window.confirm("실험 측정, 참여자별 바른 자세, 각도 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
   saveList("sessions", []);
   saveList("stands", []);
+  store.save(keyOf("people"), {});
   openHistory();
 });
 
@@ -1468,5 +1606,11 @@ $("opt-test").addEventListener("change", () => {
 
 // ---------------- 시작 ----------------
 
+const recovered = recoverDrafts();
+if (recovered.length) {
+  const list = recovered.map((s) => `${s.code} · ${bookLabel(s)} · ${alertLabel(s)} (${mmss(s.summary.totalSec)}까지${s.test ? ", 테스트" : ""})`);
+  $("recovered").textContent = `지난번에 측정 도중 앱이 닫혔어요. 그때까지의 기록을 '기록 보기'에 저장해 두었어요: ${list.join(", ")}`;
+  $("recovered").hidden = false;
+}
 show("home");
 $("storage-warning").hidden = store.isPersistent();

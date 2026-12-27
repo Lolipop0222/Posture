@@ -10,9 +10,12 @@ import {
 import { tiltFromGravity } from "../js/tilt.js";
 import { fitQuadratic, quadraticMinimum, estimateBestAngle, evalQuadratic } from "../js/quadfit.js";
 import {
-  summarize, AlertTracker, analyzeStand, meanAbsError, toCsv, sessionCsv, standCsv,
-  verifyCsv, sessionsSummaryCsv,
+  summarize, analyzeStand, meanAbsError, toCsv, sessionCsv, standCsv,
+  verifyCsv,
 } from "../js/stats.js";
+import {
+  SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, experimentCsv, experimentSummaryCsv,
+} from "../js/experiment.js";
 import { fakeAngle, fakeHidden, fakeLandmarks, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
 
 /** 두 수가 거의 같은지 (컴퓨터 계산의 아주 작은 오차는 봐준다) */
@@ -32,6 +35,18 @@ function landmarks(spec) {
   const list = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, visibility: 0 }));
   for (const [index, value] of Object.entries(spec)) list[index] = value;
   return list;
+}
+
+/** from초부터 to초까지 0.1초마다 같은 각도를 넣는다 → 울린 횟수, 알림이 보인 적이 있는지 */
+function run(tracker, from, to, angle) {
+  let rings = 0;
+  let showed = false;
+  for (let i = Math.round(from * 10); i <= Math.round(to * 10); i++) {
+    const r = tracker.update(i * 100, angle);
+    if (r.ring) rings += 1;
+    if (r.showing) showed = true;
+  }
+  return { rings, showed };
 }
 
 export const cases = [
@@ -218,26 +233,120 @@ export const cases = [
     same(s.overPct, null);
     same(s.validPct, 0);
   }],
-  ["알림: 기준 이상이 5초 이어져야 켜지고, 돌아오면 꺼진다", () => {
-    const tr = new AlertTracker(20, 5);
-    same(tr.update(0, 25), false, "0초");
-    same(tr.update(4900, 25), false, "4.9초");
-    same(tr.update(5000, 25), true, "5초");
-    same(tr.update(6000, 30), true, "6초");
-    same(tr.count, 1, "횟수");
-    same(tr.update(7000, 15), false, "자세가 돌아옴");
-    same(tr.update(8000, 25), false, "다시 숙임 — 처음부터 다시 센다");
-    same(tr.update(13000, 25), true, "다시 5초");
-    same(tr.count, 2, "횟수");
+  // ---------- 비교 실험(2단계): 숙임 기준, 횟수, 알림 ----------
+  ["숙임 기준: 바른 자세 각도 + 추가 각도", () => {
+    same(slouchThreshold(8.2), 23.2, "기본 15도");
+    same(slouchThreshold(8.2, 10), 18.2, "10도");
   }],
-  ["알림: 중간에 기준 아래로 내려가거나 측정 불가가 되면 처음부터 다시 센다", () => {
-    const tr = new AlertTracker(20, 5);
-    tr.update(0, 25);
-    tr.update(3000, 19);
-    same(tr.update(6000, 25), false, "끊겼으므로 아직");
-    tr.update(8000, null);
-    same(tr.update(12000, 25), false, "측정 불가로 끊김");
-    same(tr.count, 0, "횟수");
+  ["숙임: 기준을 5초 '넘게' 넘어야 1회, 딱 기준값은 넘은 것이 아니다", () => {
+    const tr = new SlouchTracker(20, true);
+    run(tr, 0, 5, 25);
+    same(tr.slouchCount, 0, "딱 5초");
+    same(tr.update(5100, 25), { showing: true, ring: true }, "5.1초");
+    same(tr.slouchCount, 1, "횟수");
+    run(tr, 5.2, 9, 25);
+    same(tr.slouchCount, 1, "계속 숙여도 1회");
+    const flat = new SlouchTracker(20, true);
+    run(flat, 0, 10, 20);
+    same(flat.slouchCount, 0, "기준과 같은 값");
+  }],
+  ["숙임: 알림 없음에서도 횟수는 똑같이 세고, 알림은 뜨지 않는다", () => {
+    const on = new SlouchTracker(20, true);
+    const off = new SlouchTracker(20, false);
+    let shown = false;
+    for (const tr of [on, off]) {
+      for (let k = 0; k < 3; k++) {
+        const r = [run(tr, k * 20, k * 20 + 8, 30), run(tr, k * 20 + 8.1, k * 20 + 19.9, 10)];
+        if (tr === off && r.some((x) => x.showed || x.rings)) shown = true;
+      }
+    }
+    same([on.slouchCount, off.slouchCount], [3, 3], "횟수");
+    same([on.alertCount, off.alertCount, shown], [3, 0, false], "알림");
+  }],
+  ["숙임: 중간에 돌아오거나 측정 불가가 되면 처음부터 다시 센다", () => {
+    const tr = new SlouchTracker(20, true);
+    run(tr, 0, 3, 25);
+    tr.update(3100, 19);
+    run(tr, 3.2, 8, 25);
+    same(tr.slouchCount, 0, "돌아왔다가 다시 4.8초");
+    tr.update(8100, null);
+    run(tr, 8.2, 13, 25);
+    same(tr.slouchCount, 0, "측정 불가 뒤 4.8초");
+  }],
+  ["숙임: 화면이 꺼져 값이 끊긴 시간은 숙인 것으로 세지 않는다", () => {
+    const tr = new SlouchTracker(20, true);
+    run(tr, 0, 2, 25);
+    same(tr.update(60000, 25).showing, false, "58초 끊긴 뒤 첫 값");
+    same(tr.slouchCount, 0, "횟수");
+  }],
+  ["알림: 계속 숙이면 15초마다 다시 울리고, 알림 횟수는 1회", () => {
+    const tr = new SlouchTracker(20, true);
+    const { rings } = run(tr, 0, 40, 30);
+    same(rings, 3, "소리 (5.1초, 20.1초, 35.1초)");
+    same([tr.alertCount, tr.slouchCount], [1, 1], "알림·숙임 횟수");
+  }],
+  ["알림: 고친 뒤 금방 다시 숙이면 15초가 찰 때까지 기다린다 (횟수는 센다)", () => {
+    const tr = new SlouchTracker(20, true);
+    run(tr, 0, 6, 30); // 5.1초에 울림
+    run(tr, 6.1, 7, 10);
+    same(run(tr, 7.1, 20, 30), { rings: 0, showed: false }, "아직 15초 안 됨");
+    same(tr.slouchCount, 2, "숙임은 2회");
+    same(run(tr, 20.1, 21, 30), { rings: 1, showed: true }, "15초 지남");
+  }],
+  ["알림: 고치기까지 걸린 시간 = 알림이 뜬 순간부터 돌아온 순간까지", () => {
+    const tr = new SlouchTracker(20, true);
+    run(tr, 0, 8, 30);        // 5.1초에 알림
+    tr.update(8100, 10);      // 8.1초에 고침 → 3초
+    run(tr, 8.2, 30, 10);
+    run(tr, 30.1, 40.1, 30);  // 35.2초에 알림
+    tr.update(40200, 20);     // 40.2초에 고침(딱 기준값) → 5초
+    same(tr.stats().fixSeconds, [3, 5]);
+    run(tr, 60, 70, 30);      // 알림 뒤 측정 불가 → 언제 고쳤는지 모르므로 뺀다
+    tr.update(70100, null);
+    same([tr.alertCount, tr.stats().fixSeconds.length], [3, 2], "모르는 것은 뺌");
+  }],
+  ["알림: 1초에 재는 횟수가 달라도(5번, 30번) 결과가 같다", () => {
+    for (const fps of [5, 30]) {
+      const tr = new SlouchTracker(20, true);
+      for (let i = 0; i <= 12 * fps; i++) tr.update((i * 1000) / fps, i < 10 * fps ? 30 : 10);
+      same([tr.slouchCount, tr.alertCount], [1, 1], `1초 ${fps}번`);
+      near(tr.stats().fixSeconds[0], 5, 0.25, `1초 ${fps}번 고친 시간`);
+    }
+  }],
+  ["실험 요약: 평균, 넘은 비율, 유효 비율, 고친 시간 평균", () => {
+    const records = [[1, 10, 1, 0, 0, 1], [2, 20, 1, 0, 0, 3], [3, 30, 1, 1, 0, 2], [4, 40, 1, 1, 1, 2], [5, null, 0, 0, 0, null]];
+    const m = summarizeExperiment(records, { slouchCount: 2, alertCount: 2, ringCount: 3, fixSeconds: [3, 5] });
+    same([m.meanAngle, m.overPct, m.validPct, m.retry], [25, 50, 80, false]);
+    same([m.slouchCount, m.meanFixSec, m.fixedCount, m.meanTilt], [2, 4, 2, 2]);
+    const none = summarizeExperiment([[1, null, 0, 0, 0, null]], { slouchCount: 0, alertCount: 0, ringCount: 0, fixSeconds: [] });
+    same([none.meanAngle, none.overPct, none.meanFixSec, none.retry], [null, null, null, true], "잰 것이 없을 때");
+    const of10 = (n) => Array.from({ length: 10 }, (_, i) => (i < n ? [i + 1, 10, 1, 0, 0, null] : [i + 1, null, 0, 0, 0, null]));
+    const s0 = { slouchCount: 0, alertCount: 0, ringCount: 0, fixSeconds: [] };
+    same([summarizeExperiment(of10(7), s0).retry, summarizeExperiment(of10(6), s0).retry], [false, true], "70%와 60%");
+  }],
+  ["몇 번째 측정: 같은 참여자의 마지막 번호 + 1", () => {
+    const list = [{ kind: "exp", code: "A", round: 1 }, { kind: "exp", code: "A", round: 3 }, { kind: "session", code: "A" }, { kind: "exp", code: "B", round: 1 }];
+    same([nextRound(list, "A"), nextRound(list, "B"), nextRound(list, "C")], [4, 2, 1]);
+  }],
+  ["CSV: 실험 파일과 요약 파일", () => {
+    const base = {
+      kind: "exp", code: "A", standAngle: 45, alertOn: true, round: 2, startedAt: "2026-12-27 14:00:00",
+      upright: 8, extra: 15, threshold: 23, plannedSec: 2, discomfort: 3, side: "left", tiltMode: "on",
+      records: [[1, 21.5, 1, 0, 0, 2.1], [2, 25, 1, 1, 1, 2.1]],
+    };
+    base.summary = summarizeExperiment(base.records, { slouchCount: 1, alertCount: 1, ringCount: 1, fixSeconds: [4] });
+    const csv = experimentCsv(base);
+    same(csv.charCodeAt(0), 0xfeff, "BOM");
+    const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
+    for (const want of ["데이터 종류,실제 측정", "독서대 각도(도),45", "알림,있음", "몇 번째 측정,2", "숙임 기준(도),23", "목·어깨 불편함(1~5),3"]) {
+      same(lines.includes(want), true, want);
+    }
+    same(lines.slice(-3), ["경과 시간(초),목 각도(도),측정 가능(1/0),기준 초과(1/0),알림(1/0),카메라 기울기(도)", "1,21.5,1,0,0,2.1", "2,25,1,1,1,2.1"]);
+    const off = { ...base, standAngle: null, alertOn: false, test: true };
+    const rows = experimentSummaryCsv([base, off]).replace("\uFEFF", "").trim().split("\r\n").map((l) => l.split(","));
+    same(rows.length, 3, "줄 수");
+    same(rows.every((r) => r.length === rows[0].length), true, "열 개수");
+    same(rows[2].slice(0, 6), ["테스트(가짜 데이터)", "A", "평평", "", "없음", "2"]);
   }],
 
   // ---------- 독서대 추천 판단 ----------
@@ -319,7 +428,6 @@ export const cases = [
     same(lines[2], "2,t,20,22,-2,2,1.5,오른쪽,실제 측정");
     same(csv.charCodeAt(0), 0xfeff, "엑셀용 BOM");
     const summary = { totalSec: 1, validPct: 100, meanAngle: 10, overPct: 0, alertCount: 0 };
-    same(sessionsSummaryCsv([{ test: true, summary }]).trim().endsWith("테스트(가짜 데이터)"), true, "세션 요약");
     same(sessionCsv({ test: true, summary, records: [] }).includes("데이터 종류,테스트(가짜 데이터)"), true, "세션");
   }],
 

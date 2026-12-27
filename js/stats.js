@@ -1,5 +1,5 @@
 // ============================================================
-// stats.js — 요약 통계, 알림 판정, 독서대 추천 판단, CSV 만들기
+// stats.js — 요약 통계, 독서대 추천 판단, CSV 만들기 (비교 실험의 계산은 experiment.js)
 // (카메라·화면과 상관없는 순수 계산만 모아 둔 파일. 테스트하기 쉽다)
 // ============================================================
 
@@ -55,39 +55,6 @@ export function summarize(records, threshold, alertCount = 0, baseline = null) {
     meanDelta: round1(meanDelta),
     meanTilt: round1(meanTilt),
   };
-}
-
-/**
- * 알림 판정기.
- * "기준 각도 이상"이 holdSec초 동안 끊기지 않고 이어지면 알림을 켠다.
- * 각도가 기준 아래로 돌아오면 바로 끈다. 측정 불가가 되어도 끄고 처음부터 다시 센다.
- */
-export class AlertTracker {
-  constructor(threshold, holdSec) {
-    this.threshold = threshold;
-    this.holdMs = holdSec * 1000;
-    this.overSince = null; // 기준 이상이 시작된 시각 (ms). 아니면 null
-    this.showing = false;  // 지금 알림이 떠 있는가
-    this.count = 0;        // 알림이 뜬 횟수
-  }
-  /**
-   * @param {number} now 지금 시각(ms)
-   * @param {number|null} angle 1초 이동평균 목 각도 (측정 불가면 null)
-   * @returns {boolean} 알림을 보여 줘야 하면 true
-   */
-  update(now, angle) {
-    if (angle == null || angle < this.threshold) {
-      this.overSince = null;
-      this.showing = false;
-      return false;
-    }
-    if (this.overSince == null) this.overSince = now;
-    if (!this.showing && now - this.overSince >= this.holdMs) {
-      this.showing = true;
-      this.count += 1;
-    }
-    return this.showing;
-  }
 }
 
 /** 검증 기록에서 평균 오차(절댓값 평균)를 구한다. 각도기 값을 넣은 기록이 없으면 null */
@@ -160,7 +127,7 @@ export function toCsv(rows) {
 }
 
 /** 테스트 모드의 가짜 기록인지 표시한다 (실험 결과와 섞이지 않게 모든 CSV에 넣는다) */
-const kindLabel = (x) => (x?.test ? "테스트(가짜 데이터)" : "실제 측정");
+export const kindLabel = (x) => (x?.test ? "테스트(가짜 데이터)" : "실제 측정");
 const SIDE_LABEL = { left: "왼쪽", right: "오른쪽" };
 export const sideLabel = (side) => SIDE_LABEL[side] ?? "";
 
@@ -179,7 +146,7 @@ export const tiltLabel = (mode) => TILT_LABEL[mode] ?? "";
 /** 1초별 기록 한 줄에서 기준 대비 값 */
 const deltaOf = (angle, baseline) => (angle == null || baseline == null ? null : round1(angle - baseline));
 
-/** 세션 하나: 위쪽에 세션 정보·요약, 한 줄 띄우고 1초별 기록 */
+/** 예전 방식 세션과 각도 추천 측정 하나: 위쪽에 세션 정보·요약, 한 줄 띄우고 1초별 기록 */
 export function sessionCsv(s) {
   const m = s.summary;
   const baseline = m.baseline ?? null;
@@ -211,24 +178,6 @@ export function sessionCsv(s) {
   ];
   for (const [t, angle, valid, alert, tilt] of s.records) {
     rows.push([t, angle, deltaOf(angle, baseline), valid, alert, tilt ?? null]);
-  }
-  return toCsv(rows);
-}
-
-/** 여러 세션의 요약만 한 줄씩 (세션끼리 비교할 때) */
-export function sessionsSummaryCsv(sessions) {
-  const rows = [[
-    "시작 시각", "참여자 코드", "조건", "모드", "기준 각도(도)", "전체 측정 시간(초)",
-    "유효 데이터 비율(%)", "평균 목 각도(도)", "기준 각도 이상 시간 비율(%)", "알림 횟수",
-    "기준 자세 각도(도)", "평균 기준 대비(도)", "평균 카메라 기울기(도)", "자세 인식 모델", "잰 쪽", "데이터 종류",
-  ]];
-  for (const s of sessions) {
-    const m = s.summary;
-    rows.push([
-      s.startedAt, s.code, s.condition, modeLabel(s), s.threshold, m.totalSec,
-      m.validPct, m.meanAngle, m.overPct, m.alertCount,
-      m.baseline, m.meanDelta, m.meanTilt, s.model ?? "", sideLabel(s.side), kindLabel(s),
-    ]);
   }
   return toCsv(rows);
 }

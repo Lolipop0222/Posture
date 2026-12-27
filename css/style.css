@@ -182,8 +182,6 @@ legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
 @keyframes blink { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
 .time { font-size: clamp(3.2rem, 18vw, 6rem); font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; margin: 8px 0 0; }
-.angle { font-size: 3rem; font-weight: 800; font-variant-numeric: tabular-nums; margin: 12px 0 0; line-height: 1.1; }
-.angle small { display: inline; font-size: 1.6rem; }
 .alert-text {
   font-size: 1.7rem; font-weight: 800; color: #fff; background: var(--danger);
   padding: 12px 20px; border-radius: 14px; margin-top: 14px;
@@ -200,7 +198,6 @@ body.alerting #alert-frame { border-width: 14px; }
   .measuring .hint { display: none; }
   .live { font-size: 1.1rem; }
   .time { font-size: 3.2rem; margin: 0; }
-  .angle { font-size: 2rem; margin: 0; }
   .alert-text { font-size: 1.3rem; padding: 6px 16px; margin-top: 4px; }
   .measuring .btn { margin-top: 8px; min-height: 48px; }
 }
