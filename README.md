@@ -1,6 +1,6 @@
 # 공부 자세 측정기 (목 각도 측정 웹앱)
 
-**바로 열기: https://lolipop0222.github.io/posture/** (폰은 크롬·사파리로. 계산 테스트: https://lolipop0222.github.io/posture/tests/tests.html)
+**바로 열기: https://lolipop0222.github.io/Posture/** (폰은 크롬·사파리로. 계산 테스트: https://lolipop0222.github.io/Posture/tests/tests.html)
 
 옆에서 찍은 영상으로 **목 각도**(고개를 얼마나 숙였는지)를 재는 탐구용 웹앱이에요.
 서버·로그인·DB 없이 브라우저에서만 돌아가고, **영상과 사진은 저장하거나 전송하지 않습니다.** 남는 것은 각도 숫자 기록뿐이에요.
@@ -55,7 +55,7 @@ posture/  (이 저장소)
 
 ### B. GitHub Pages로 올려서 폰에서 열기 (https)
 
-> 이 저장소(`Lolipop0222/posture`)는 이미 이렇게 올라가 있어요. 아래는 **새로 다른 저장소에 올릴 때**의 방법이에요. 이 저장소의 파일을 고치면 1~2분 뒤 위의 주소에 반영돼요.
+> 이 저장소(`Lolipop0222/Posture`)는 이미 이렇게 올라가 있어요. 아래는 **새로 다른 저장소에 올릴 때**의 방법이에요. 이 저장소의 파일을 고치면 1~2분 뒤 위의 주소에 반영돼요.
 
 1. [github.com](https://github.com)에 로그인 → 오른쪽 위 **+** → **New repository**.
 2. 이름을 정하고(예: `posture`) **Public**을 고른 뒤 **Create repository**.
@@ -64,6 +64,7 @@ posture/  (이 저장소)
    - `index.html`이 저장소 맨 위에 보여야 해요. (폴더째 올리면 주소 끝에 그 폴더 이름을 붙여야 합니다)
 5. 저장소의 **Settings** → 왼쪽 **Pages** → *Build and deployment*의 **Source: Deploy from a branch**, **Branch: main / (root)** → **Save**.
 6. 1~2분 뒤 같은 화면 위쪽에 주소가 나와요: `https://내아이디.github.io/posture/`
+   - 저장소 이름의 **대문자·소문자까지 똑같이** 써야 해요. 다르면 404가 떠요.
 7. 폰의 **크롬(안드로이드) / 사파리(아이폰)** 에서 그 주소를 열고 카메라를 **허용**.
    - 카카오톡·인스타 안에서 열리는 브라우저는 카메라가 안 될 수 있어요. 주소를 복사해 크롬/사파리에 붙여 넣으세요.
 8. 파일을 고치면 같은 방법으로 다시 올리면 돼요. (반영까지 1~2분, 폰에서 새로 고침)
