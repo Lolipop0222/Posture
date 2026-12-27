@@ -5,15 +5,15 @@
 // ============================================================
 
 import {
-  neckAngleDeg, measureNeck, pickSide, MovingAverage, upFromTilt, sideViewRatio, median,
+  neckAngleDeg, measureNeck, pickSide, MovingAverage, upFromTilt, sideViewRatio, median, SideLock, LM,
 } from "../js/angle.js";
 import { tiltFromGravity } from "../js/tilt.js";
 import { fitQuadratic, quadraticMinimum, estimateBestAngle, evalQuadratic } from "../js/quadfit.js";
 import {
   summarize, AlertTracker, analyzeStand, meanAbsError, toCsv, sessionCsv, standCsv,
-  referenceSummary, percentileRank, shareBelow,
+  verifyCsv, sessionsSummaryCsv,
 } from "../js/stats.js";
-import { CVA_SITTING_EVALUATOR1, CVA_SITTING_EVALUATOR2 } from "../js/reference.js";
+import { fakeAngle, fakeHidden, fakeLandmarks, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
 
 /** 두 수가 거의 같은지 (컴퓨터 계산의 아주 작은 오차는 봐준다) */
 function near(actual, expected, tolerance = 1e-6, what = "값") {
@@ -64,6 +64,58 @@ export const cases = [
     same(m.ok, true, "측정 가능");
     near(m.angle, 45, 1e-6, "각도");
     same(m.side, "left", "고른 쪽");
+  }],
+  ["프레임 측정: 화면 비율이 달라도(가로 1280×720, 세로 720×1280) 실제 45°는 45°, 30°는 30°", () => {
+    for (const [w, h] of [[1280, 720], [720, 1280], [640, 480], [500, 500]]) {
+      for (const deg of [30, 45]) {
+        const a = (deg * Math.PI) / 180;
+        const shoulder = { x: w / 2, y: h * 0.7 }; // 픽셀로 먼저 놓고
+        const ear = { x: shoulder.x + 150 * Math.sin(a), y: shoulder.y - 150 * Math.cos(a) };
+        const lm = landmarks({ // 0~1 비율로 바꿔서 넣는다
+          7: { x: ear.x / w, y: ear.y / h, visibility: 0.9 },
+          11: { x: shoulder.x / w, y: shoulder.y / h, visibility: 0.9 },
+        });
+        near(measureNeck(lm, w, h).angle, deg, 1e-6, `${w}×${h}의 ${deg}°`);
+      }
+    }
+  }],
+  ["재는 쪽 고정: 처음 10프레임으로 정하고, 그 뒤 반대쪽이 더 잘 보여도 바뀌지 않는다", () => {
+    const frame = (left, right) => landmarks({
+      7: { x: 0.55, y: 0.3, visibility: left }, 11: { x: 0.5, y: 0.6, visibility: left },
+      8: { x: 0.6, y: 0.3, visibility: right }, 12: { x: 0.5, y: 0.6, visibility: right },
+    });
+    const lock = new SideLock();
+    same(lock.update(null), null, "사람이 없을 때");
+    for (let i = 0; i < 10; i++) lock.update(frame(0.9, 0.88));
+    same([lock.side, lock.locked], ["left", true], "고정");
+    const before = measureNeck(frame(0.9, 0.88), 1280, 720, null, lock.update(frame(0.9, 0.88)));
+    const after = measureNeck(frame(0.88, 0.99), 1280, 720, null, lock.update(frame(0.88, 0.99)));
+    same(after.side, "left", "반대쪽이 더 잘 보여도");
+    near(after.angle, before.angle, 1e-9, "각도가 튀지 않음");
+  }],
+  ["재는 쪽 고정: 한 프레임만 반대쪽이 잘 보여도 합계로 정한다, 안 보이는 프레임은 세지 않는다", () => {
+    const frame = (left, right) => landmarks({
+      7: { x: 0.5, y: 0.3, visibility: left }, 11: { x: 0.5, y: 0.6, visibility: left },
+      8: { x: 0.5, y: 0.3, visibility: right }, 12: { x: 0.5, y: 0.6, visibility: right },
+    });
+    const lock = new SideLock();
+    for (let i = 0; i < 20; i++) lock.update(frame(0.3, 0.2));
+    same(lock.locked, false, "안 보이는 동안에는 고정하지 않음");
+    lock.update(frame(0.95, 0.9));
+    for (let i = 0; i < 9; i++) lock.update(frame(0.6, 0.9));
+    same([lock.side, lock.locked], ["right", true], "합계가 큰 쪽");
+    lock.flip();
+    same(lock.side, "left", "직접 바꾸기");
+    lock.reset();
+    same([lock.side, lock.locked], [null, false], "다시 정하기");
+  }],
+  ["재는 쪽 고정: 고정한 쪽이 안 보이면 측정 불가 (반대쪽으로 몰래 바꾸지 않는다)", () => {
+    const lm = landmarks({
+      7: { x: 0.5, y: 0.3, visibility: 0.2 }, 11: { x: 0.5, y: 0.6, visibility: 0.9 },
+      8: { x: 0.5, y: 0.3, visibility: 0.9 }, 12: { x: 0.5, y: 0.6, visibility: 0.9 },
+    });
+    const m = measureNeck(lm, 640, 480, null, "left");
+    same([m.ok, m.otherOk], [false, true]);
   }],
   ["프레임 측정: 더 잘 보이는 쪽(오른쪽)을 고른다", () => {
     const lm = landmarks({
@@ -239,28 +291,36 @@ export const cases = [
     same(meanAbsError([{ appAngle: 20, manual: null }]), null, "기록 없음");
   }],
 
-  // ---------- 실제 사람 데이터(참고 집단) ----------
-  ["참고 데이터: 92명, 평가자 2명 값이 모두 들어 있다", () => {
-    same(CVA_SITTING_EVALUATOR1.length, 92, "평가자 1");
-    same(CVA_SITTING_EVALUATOR2.length, 92, "평가자 2");
+  // ---------- 테스트 모드(가짜 데이터) ----------
+  ["테스트 모드: 가짜 좌표를 실제 계산에 넣으면 정한 정답 각도가 나온다 (쪽도 바뀌지 않는다)", () => {
+    const lock = new SideLock();
+    for (let t = 0; t < 40; t += 0.1) {
+      const lm = fakeLandmarks(t);
+      const m = measureNeck(lm, FAKE_WIDTH, FAKE_HEIGHT, null, lock.update(lm));
+      if (fakeHidden(t)) same(m.ok, false, `${t.toFixed(1)}초 가림`);
+      else {
+        same(m.side, "left", `${t.toFixed(1)}초 재는 쪽`);
+        near(m.angle, fakeAngle(t), 1e-6, `${t.toFixed(1)}초 각도`);
+      }
+    }
+    // 이 가짜 데이터에는 반대쪽(오른쪽)이 더 잘 보이는 순간이 있어야 시험이 의미가 있다
+    let rightWins = false;
+    for (let t = 0; t < 40; t += 0.1) if (pickSide(fakeLandmarks(t)).side === "right") rightWins = true;
+    same(rightWins, true, "오른쪽이 더 잘 보이는 순간");
+    same(LM.LEFT_EAR, 7);
   }],
-  ["참고 데이터: 요약이 원본 분석 결과와 같다 (평균 50.4°, 표준편차 5.3°, 평가자 간 차이 1.0°)", () => {
-    const r = referenceSummary(CVA_SITTING_EVALUATOR1, CVA_SITTING_EVALUATOR2);
-    same(r.mean, 50.4, "평균");
-    same(r.sd, 5.3, "표준편차");
-    same(r.raterDiff, 1, "평가자 간 차이");
-    same([r.min, r.max], [37.7, 63.5], "범위");
-  }],
-  ["참고 데이터: 요약 계산을 작은 예로 확인", () => {
-    const r = referenceSummary([50, 40], [52, 40]);
-    same(r.values, [51, 40], "두 평가자 평균");
-    same(r.raterDiff, 1, "평가자 간 차이 (2와 0의 평균)");
-  }],
-  ["백분위: 작은 값의 비율, 같은 값은 절반만 센다", () => {
-    near(percentileRank([10, 20, 30, 40], 25), 50, 1e-9, "가운데");
-    near(percentileRank([10, 20, 30, 40], 20), 37.5, 1e-9, "동점");
-    near(percentileRank([10, 20, 30, 40], 5), 0, 1e-9, "가장 작음");
-    near(shareBelow([10, 20, 30, 40], 30), 50, 1e-9, "30 미만 비율");
+  ["CSV: 가짜 기록에는 '테스트', 실제 기록에는 '실제 측정'이라고 남는다", () => {
+    const csv = verifyCsv([
+      { time: "t", appAngle: 20, manual: 18, tilt: null, side: "left", test: true },
+      { time: "t", appAngle: 20, manual: 22, tilt: 1.5, side: "right" },
+    ]);
+    const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
+    same(lines[1], "1,t,20,18,2,2,,왼쪽,테스트(가짜 데이터)");
+    same(lines[2], "2,t,20,22,-2,2,1.5,오른쪽,실제 측정");
+    same(csv.charCodeAt(0), 0xfeff, "엑셀용 BOM");
+    const summary = { totalSec: 1, validPct: 100, meanAngle: 10, overPct: 0, alertCount: 0 };
+    same(sessionsSummaryCsv([{ test: true, summary }]).trim().endsWith("테스트(가짜 데이터)"), true, "세션 요약");
+    same(sessionCsv({ test: true, summary, records: [] }).includes("데이터 종류,테스트(가짜 데이터)"), true, "세션");
   }],
 
   // ---------- 정확도 높이기: 기울기 보정, 옆모습 점검, 중앙값, 기준 자세 ----------
@@ -349,7 +409,8 @@ export const cases = [
       records: [[1, 21.5, 1, 0, 2.1], [2, null, 0, 0, null]],
     });
     const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
-    same(lines[1], "참여자 코드,A");
+    same(lines[1], "데이터 종류,실제 측정");
+    same(lines[2], "참여자 코드,A");
     same(lines.includes("평균 목 각도(도),21.5"), true, "요약");
     same(lines.includes("기준 자세 각도(도),8"), true, "기준 자세");
     same(lines.includes("카메라 기울기 보정,사용(센서로 자동 보정)"), true, "기울기 보정");
@@ -377,14 +438,14 @@ export const cases = [
       analysis: { fit: { x: 44.8 } },
     });
     const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
-    same(lines[0].split(",").length, 10, "열 개수");
-    same(lines[1], "B,45,1,15,20,4,95,44.8,안 잼,");
+    same(lines[0].split(",").length, 11, "열 개수");
+    same(lines[1], "B,45,1,15,20,4,95,44.8,안 잼,,실제 측정");
     const withBase = standCsv({
       code: "B", baseline: 9,
       results: [{ standAngle: 45, order: 1, meanAngle: 15, overPct: 20, validPct: 95, comfort: 4 }],
       analysis: { fit: { x: null } },
     });
-    same(withBase.replace("\uFEFF", "").trim().split("\r\n")[1], "B,45,1,15,20,4,95,추정 안 함,9,6", "기준 자세 있음");
+    same(withBase.replace("\uFEFF", "").trim().split("\r\n")[1], "B,45,1,15,20,4,95,추정 안 함,9,6,실제 측정", "기준 자세 있음");
   }],
 ];
 

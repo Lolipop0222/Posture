@@ -3,15 +3,15 @@
 // 핵심 계산은 angle.js(목 각도), quadfit.js(2차 곡선), stats.js(통계)에 있다.
 // ============================================================
 
-import { measureNeck, MovingAverage, median, SIDE_VIEW_LIMIT } from "./angle.js";
+import { measureNeck, MovingAverage, median, SIDE_VIEW_LIMIT, SideLock, upFromTilt } from "./angle.js";
+import { fakeLandmarks, drawFakeScene, FAKE_WIDTH, FAKE_HEIGHT } from "./fake.js";
 import { startTilt, currentTilt, tiltMessage } from "./tilt.js";
 import { evalQuadratic } from "./quadfit.js";
 import {
   summarize, AlertTracker, meanAbsError, analyzeStand, round1, LOW_TRUST_PCT,
   sessionCsv, sessionsSummaryCsv, verifyCsv, standCsv,
-  referenceSummary, percentileRank, shareBelow, tiltLabel,
+  tiltLabel, sideLabel,
 } from "./stats.js";
-import { CVA_SITTING_EVALUATOR1, CVA_SITTING_EVALUATOR2, CVA_CUTOFFS, REFERENCE_SOURCE } from "./reference.js";
 import * as store from "./storage.js";
 import {
   loadPose, detect, startCamera, stopCamera, cameraIsOn, cameraErrorMessage, MODELS, loadedModel,
@@ -75,9 +75,19 @@ function numberFrom(id) {
 // ---------------- 저장된 것들 ----------------
 
 const settings = { facing: "environment", tiltOn: true, model: "full", ...store.load("settings", {}) };
-const getSessions = () => store.load("sessions", []);
-const getStands = () => store.load("stands", []);
-const getVerify = () => store.load("verify", []);
+
+// 테스트 모드: 카메라 대신 가짜 자세 데이터(fake.js)로 앱을 돌려 본다.
+// 기록은 이름 앞에 "test."를 붙인 다른 칸에 저장해서 실제 기록과 절대 섞이지 않게 한다.
+// 켠 상태를 저장하지 않으므로, 페이지를 새로 열면 항상 실제 측정으로 시작한다.
+let testMode = false;
+const keyOf = (name) => (testMode ? `test.${name}` : name);
+const loadList = (name) => store.load(keyOf(name), []);
+const saveList = (name, list) => store.save(keyOf(name), list);
+const testMark = () => (testMode ? { test: true } : {});
+
+const getSessions = () => loadList("sessions");
+const getStands = () => loadList("stands");
+const getVerify = () => loadList("verify");
 
 // ---------------- 화면 전환 ----------------
 
@@ -108,7 +118,9 @@ function show(name) {
   // 카메라 화면은 자세 잡기·검증에서만 보인다. 측정 중에는 숨긴다.
   stage.hidden = !CAMERA_SCREENS.has(name) || name === "stand-comfort";
   stage.classList.toggle("concealed", HIDDEN_CAMERA.has(name));
-  stage.classList.toggle("mirror", settings.facing === "user");
+  stage.classList.toggle("mirror", source.mirrored());
+  stage.classList.toggle("fake", testMode);
+  $("live-angle").hidden = name !== "verify"; // 실시간 각도는 정확도 검증 화면에서만 보여 준다
   loopPaused = !(name === "prep" || name === "verify" || HIDDEN_CAMERA.has(name));
   if (!HIDDEN_CAMERA.has(name)) frameHandler = null;
 
@@ -146,6 +158,21 @@ let loopPaused = true;
 let lastDetect = 0;
 let frameHandler = null; // 프레임마다 불리는 함수 (측정 결과, 지금 시각 ms, 기울기 상태)
 
+// 영상이 나오는 곳. 실제 카메라와 테스트 모드의 가짜 장면을 같은 방법으로 쓰게 해 준다.
+const fakeSeconds = () => (performance.now() - fakeStart) / 1000;
+let fakeStart = 0;
+const source = {
+  on: () => testMode || cameraIsOn(),
+  ready: () => testMode || (video.readyState >= 2 && video.videoWidth > 0),
+  width: () => (testMode ? FAKE_WIDTH : video.videoWidth),
+  height: () => (testMode ? FAKE_HEIGHT : video.videoHeight),
+  landmarks: () => (testMode ? fakeLandmarks(fakeSeconds()) : detect(video)),
+  mirrored: () => !testMode && settings.facing === "user",
+};
+
+// 재는 쪽(왼쪽/오른쪽)은 카메라를 연 뒤 처음 1초 동안 정하고, 측정이 끝날 때까지 유지한다
+const sideLock = new SideLock();
+
 const DETECT_EVERY_MS = 100; // 1초에 약 10번 잰다 (배터리·발열을 줄이려고)
 
 function startLoop() {
@@ -163,29 +190,34 @@ function loopTick() {
   requestAnimationFrame(loopTick);
   const now = performance.now();
   if (loopPaused || now - lastDetect < DETECT_EVERY_MS) return;
-  if (video.readyState < 2 || !video.videoWidth) return;
+  if (!source.ready()) return;
   lastDetect = now;
 
   const t = readTilt();
+  const tilt = t.status === "on" ? t.tilt : null;
+  let landmarks = null;
   let m;
   try {
-    m = measureNeck(detect(video), video.videoWidth, video.videoHeight, t.status === "on" ? t.tilt : null);
+    landmarks = source.landmarks();
+    m = measureNeck(landmarks, source.width(), source.height(), tilt, sideLock.update(landmarks));
   } catch {
     m = { ok: false, reason: "인식 중 오류가 났어요" };
   }
-  if (currentScreen === "prep" || currentScreen === "verify") drawOverlay(m);
+  if (currentScreen === "prep" || currentScreen === "verify") drawOverlay(m, landmarks, tilt);
   if (frameHandler) frameHandler(m, Date.now(), t);
 }
 
 /** 지금 카메라 기울기 (보정을 끄면 status "off") */
 function readTilt() {
-  return settings.tiltOn ? currentTilt(settings.facing) : { status: "off" };
+  return settings.tiltOn && !testMode ? currentTilt(settings.facing) : { status: "off" };
 }
 
 // 자세 잡기·검증 화면의 안내 (기울기, 옆모습). 옆모습 값은 1초 평균으로 부드럽게 해서 깜빡이지 않게 한다
 const sideAverage = new MovingAverage(1000);
 function showSetupHints(m, t, tiltEl, sideEl) {
-  const msg = tiltMessage(t, settings.tiltOn);
+  const msg = testMode
+    ? { text: "테스트 모드에서는 기울기 센서를 쓰지 않아요.", warn: false }
+    : tiltMessage(t, settings.tiltOn);
   tiltEl.textContent = msg.text;
   tiltEl.className = `status small${msg.warn ? " bad" : ""}`;
   const now = performance.now();
@@ -198,18 +230,40 @@ function showSetupHints(m, t, tiltEl, sideEl) {
   }
 }
 
-/** 카메라 화면 위에 귀·어깨 점과 연결선만 그린다 (각도 숫자는 그리지 않는다) */
-function drawOverlay(m) {
-  const w = video.videoWidth;
-  const h = video.videoHeight;
+/** 귀·어깨가 보이는지, 어느 쪽을 재는지 한 문장으로 */
+function detectStatus(m, okText) {
+  if (m.ok) return `${okText} (재는 쪽: ${sideLabel(m.side)}${sideLock.locked ? ", 고정됨" : ", 정하는 중"})`;
+  if (m.otherOk && sideLock.locked) {
+    return `${sideLabel(sideLock.side)} ${m.reason}. 반대쪽은 잘 보여요. 돌아앉았다면 '재는 쪽 바꾸기'를 눌러 주세요.`;
+  }
+  return `${m.reason}. 카메라 위치를 조정해 주세요.`;
+}
+
+/**
+ * 카메라 화면 위에 그린다: 가운데 수직 안내선(항상), 귀·어깨 점, 연결선, 어깨에서 올린 수직선
+ */
+function drawOverlay(m, landmarks, tilt) {
+  const w = source.width();
+  const h = source.height();
   if (overlay.width !== w || overlay.height !== h) {
     overlay.width = w;
     overlay.height = h;
   }
   const ctx = overlay.getContext("2d");
   ctx.clearRect(0, 0, w, h);
-  if (!m.ok) return;
+  if (testMode && landmarks) drawFakeScene(ctx, landmarks, w, h);
   const s = Math.max(w, h) / 640;
+
+  // 가운데 수직 안내선: 사람이 없어도 항상 보인다. 문틀과 나란한지 보고 폰을 맞춘다
+  const guide = upFromTilt(tilt ?? 0);
+  ctx.lineWidth = 2 * s;
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.85)";
+  ctx.beginPath();
+  ctx.moveTo(w / 2 - guide.x * h, h / 2 - guide.y * h);
+  ctx.lineTo(w / 2 + guide.x * h, h / 2 + guide.y * h);
+  ctx.stroke();
+
+  if (!m.ok) return;
   // 진짜 수직선 (기울기 보정을 하면 폰이 기운 만큼 기울어져 그려진다)
   const len = Math.hypot(m.ear.x - m.shoulder.x, m.ear.y - m.shoulder.y) * 1.2;
   ctx.lineWidth = 3 * s;
@@ -255,6 +309,12 @@ async function ensureCamera(statusEl) {
     statusEl.className = `status ${cls}`;
   };
   try {
+    if (testMode) {
+      say("테스트 모드: 가짜 데이터를 써요.");
+      fakeStart = performance.now();
+      startLoop();
+      return true;
+    }
     if (!cameraIsOn()) {
       say("카메라를 여는 중… (권한을 물으면 '허용'을 눌러 주세요)");
       await startCamera(video, settings.facing);
@@ -285,11 +345,13 @@ async function ensureCamera(statusEl) {
 
 /** 전면 ↔ 후면 카메라 바꾸기 */
 async function flipCamera(statusEl, afterReady) {
+  if (testMode) return afterReady?.(); // 가짜 데이터에는 바꿀 카메라가 없다
   settings.facing = settings.facing === "user" ? "environment" : "user";
   store.save("settings", settings);
   syncFacingRadios();
   stopCamera(video);
-  stage.classList.toggle("mirror", settings.facing === "user");
+  sideLock.reset();
+  stage.classList.toggle("mirror", source.mirrored());
   if (await ensureCamera(statusEl)) afterReady?.();
 }
 
@@ -371,9 +433,10 @@ function beep() {
 
 let prepOnStart = null;
 
-async function openPrep({ title, instruction, onStart }) {
-  if (settings.tiltOn) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
+async function openPrep({ title, instruction, onStart, keepSide = false }) {
+  if (settings.tiltOn && !testMode) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
   prepOnStart = onStart;
+  if (!keepSide) sideLock.reset();
   $("prep-tilt").textContent = "";
   $("prep-side").hidden = true;
   $("prep-title").textContent = title;
@@ -388,13 +451,14 @@ function watchPrep() {
   $("prep-start").disabled = false;
   const status = $("prep-status");
   frameHandler = (m, now, t) => {
-    status.textContent = m.ok ? "귀와 어깨가 인식됐어요. 시작해도 좋아요." : `${m.reason}. 카메라 위치를 조정해 주세요.`;
+    status.textContent = detectStatus(m, "귀와 어깨가 인식됐어요. 시작해도 좋아요.");
     status.className = `status ${m.ok ? "ok" : "bad"}`;
     showSetupHints(m, t, $("prep-tilt"), $("prep-side"));
   };
 }
 
 $("prep-start").addEventListener("click", () => prepOnStart?.());
+$("prep-side-flip").addEventListener("click", () => sideLock.flip());
 $("prep-flip").addEventListener("click", () => {
   $("prep-start").disabled = true;
   flipCamera($("prep-status"), watchPrep);
@@ -479,8 +543,9 @@ function runMeasurement(opt) {
         alertCount: tracker?.count ?? 0,
         startedAt,
         tiltMode: tiltModeOf(tiltSeen),
-        resolution: `${video.videoWidth}×${video.videoHeight}`,
-        model: MODELS[loadedModel()]?.label ?? "",
+        resolution: `${source.width()}×${source.height()}`,
+        model: testMode ? "가짜 데이터" : MODELS[loadedModel()]?.label ?? "",
+        side: sideLock.side,
       });
     }
     measuring = { finish };
@@ -489,6 +554,7 @@ function runMeasurement(opt) {
 
 /** 측정 동안 기울기 보정을 어떻게 했는지 한 단어로 (CSV 기록용) */
 function tiltModeOf(seen) {
+  if (testMode) return "off";
   const kinds = Object.keys(seen);
   if (!kinds.length) return settings.tiltOn ? "none" : "off";
   if (kinds.length === 1) return kinds[0] === "waiting" ? "none" : kinds[0];
@@ -569,7 +635,7 @@ const asObjects = (records) =>
 
 /** 세션을 목록 맨 앞에 저장한다. @returns {boolean} 브라우저에 저장됐는가 */
 function saveSession(session) {
-  return store.save("sessions", [session, ...getSessions()]);
+  return saveList("sessions", [session, ...getSessions()]);
 }
 
 // ---------------- 측정 세션 ----------------
@@ -639,7 +705,10 @@ async function runSession(cfg) {
 
 /** 측정 방법 정보 (CSV에 남겨서 나중에 어떻게 쟀는지 알 수 있게) */
 function measureInfo(result) {
-  return { tiltMode: result.tiltMode, model: result.model, resolution: result.resolution, secondStat: "median" };
+  return {
+    ...testMark(), side: result.side,
+    tiltMode: result.tiltMode, model: result.model, resolution: result.resolution, secondStat: "median",
+  };
 }
 
 /** "+3.2" / "−1.5" 처럼 부호를 붙인다 */
@@ -682,8 +751,11 @@ function showSummary(session, saved) {
   show("summary");
 }
 
+/** 파일 이름 앞머리. 가짜 기록은 파일 이름만 봐도 알 수 있게 한다 */
+const filePrefix = (x) => (x?.test ? "테스트_자세" : "자세");
+
 function downloadSession(s) {
-  download(`자세_${fileSafe(s.code, s.condition)}_${stampForFile(s.startedAt)}.csv`, sessionCsv(s));
+  download(`${filePrefix(s)}_${fileSafe(s.code, s.condition)}_${stampForFile(s.startedAt)}.csv`, sessionCsv(s));
 }
 $("sum-csv").addEventListener("click", () => summarySession && downloadSession(summarySession));
 
@@ -700,25 +772,44 @@ function clearFreeze() {
 }
 
 async function openVerify() {
-  if (settings.tiltOn) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
+  if (settings.tiltOn && !testMode) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
   $("v-tilt").textContent = "";
   $("v-side").hidden = true;
+  sideLock.reset();
+  setLiveAngle(null);
   show("verify");
   renderVerify();
   $("v-shot").disabled = true;
   if (await ensureCamera($("v-status"))) watchVerify();
 }
 
+/** 실시간 각도 (최근 1초 이동평균). 잴 수 없으면 "측정 불가" */
+function setLiveAngle(angle) {
+  $("live-angle").textContent = angle == null ? "측정 불가" : `목 각도 ${Math.round(angle)}°`;
+}
+
 function watchVerify() {
   $("v-shot").disabled = false;
   const status = $("v-status");
+  const average = new MovingAverage(1000);
+  let side = null;
   frameHandler = (m, now, t) => {
-    status.textContent = m.ok ? "귀와 어깨가 보여요. 버튼을 눌러 재 보세요." : `${m.reason}. 카메라 위치를 조정해 주세요.`;
+    if (m.ok) {
+      if (m.side !== side) average.clear(); // 재는 쪽을 바꾸면 예전 쪽의 값은 버린다
+      side = m.side;
+      average.add(now, m.angle);
+    }
+    setLiveAngle(m.ok ? average.value(now) : null);
+    status.textContent = detectStatus(m, "귀와 어깨가 보여요. 버튼을 눌러 재 보세요.");
     status.className = `status ${m.ok ? "ok" : "bad"}`;
     showSetupHints(m, t, $("v-tilt"), $("v-side"));
   };
 }
 
+$("v-side-flip").addEventListener("click", () => {
+  resumeVerify();
+  sideLock.flip();
+});
 $("v-flip").addEventListener("click", () => {
   resumeVerify();
   $("v-shot").disabled = true;
@@ -726,29 +817,31 @@ $("v-flip").addEventListener("click", () => {
 });
 
 $("v-shot").addEventListener("click", () => {
-  if (video.readyState < 2 || !video.videoWidth) return;
+  if (!source.ready()) return;
   loopPaused = true;
   frameHandler = null;
-  const w = video.videoWidth;
-  const h = video.videoHeight;
+  const w = source.width();
+  const h = source.height();
 
   // 1) 지금 장면을 그대로 복사해 둔다 (이 사진으로 각도를 잰다 → 그림과 숫자가 정확히 같은 순간)
   const shot = document.createElement("canvas");
   shot.width = w;
   shot.height = h;
-  shot.getContext("2d").drawImage(video, 0, 0, w, h);
+  const fake = testMode ? source.landmarks() : null;
+  if (fake) drawFakeScene(shot.getContext("2d"), fake, w, h);
+  else shot.getContext("2d").drawImage(video, 0, 0, w, h);
 
   const t = readTilt();
   const tilt = t.status === "on" ? t.tilt : null;
   let m;
   try {
-    m = measureNeck(detect(shot), w, h, tilt);
+    m = measureNeck(fake ?? detect(shot), w, h, tilt, sideLock.side);
   } catch {
     m = { ok: false, reason: "인식 중 오류가 났어요" };
   }
 
   // 2) 멈춘 화면에 그린다. 전면 카메라는 미리보기처럼 좌우를 뒤집어 보여 준다(각도는 그대로다).
-  const mirror = settings.facing === "user";
+  const mirror = source.mirrored();
   const flipX = (p) => (mirror ? { x: w - p.x, y: p.y } : p);
   const flipDir = (d) => (mirror ? { x: -d.x, y: d.y } : d);
   freeze.width = w;
@@ -768,9 +861,9 @@ $("v-shot").addEventListener("click", () => {
     drawVerifyMarks(ctx, flipX(m.ear), flipX(m.shoulder), flipDir(m.up), angle, w, h);
     const entries = [
       ...getVerify(),
-      { id: newId(), time: localStamp(), appAngle: angle, manual: null, cva: null, tilt: round1(tilt) },
+      { id: newId(), time: localStamp(), appAngle: angle, manual: null, tilt: round1(tilt), side: m.side, ...testMark() },
     ];
-    store.save("verify", entries);
+    saveList("verify", entries);
     renderVerify();
     status.textContent = `앱이 잰 각도: ${angle}° — 각도기로 잰 값을 아래 ${entries.length}번 칸에 적어 주세요.`;
     status.className = "status ok";
@@ -848,7 +941,7 @@ function resumeVerify() {
   clearFreeze();
   stage.hidden = false;
   loopPaused = false;
-  if (cameraIsOn()) watchVerify();
+  if (source.on()) watchVerify();
 }
 $("v-resume").addEventListener("click", resumeVerify);
 
@@ -860,52 +953,6 @@ function updateVerifyMae() {
     mae == null
       ? "각도기로 잰 값을 넣으면 평균 오차가 계산돼요."
       : `평균 오차: ${round1(mae)}° (각도기 값을 넣은 ${filled}개의 |앱 − 각도기| 평균)`;
-  renderReference(entries, mae);
-}
-
-// 실제 사람 92명의 CVA 데이터 (js/reference.js) — 한 번만 요약해 둔다
-const REF = referenceSummary(CVA_SITTING_EVALUATOR1, CVA_SITTING_EVALUATOR2);
-const RATER_DIFF = REF.raterDiff.toFixed(1); // 화면에 "1.0"처럼 보이게
-
-/** 검증 기록을 실제 사람 데이터와 비교한 문장들 */
-function renderReference(entries, mae) {
-  const lines = [];
-  const p = (text, cls = "") => lines.push(el("p", { class: cls, text }));
-
-  // 1) 측정 오차 비교: 사람 평가자 두 명이 같은 사진을 재도 생기는 차이
-  if (mae == null) {
-    p(`참고: 사람 평가자 두 명이 같은 사진을 각도기(프로그램)로 따로 재도 평균 ${RATER_DIFF}° 차이가 났어요. 각도기 값을 넣으면 앱의 오차와 비교해 줘요.`);
-  } else {
-    const m = round1(mae);
-    const verdict =
-      m <= REF.raterDiff
-        ? "사람 두 명이 서로 다르게 재는 정도와 비슷하거나 작아요."
-        : m <= REF.raterDiff * 3
-          ? "사람끼리의 차이보다는 크지만, 몇 도 안쪽이에요. 카메라 위치(정확히 옆, 기울지 않게)를 확인해 보세요."
-          : "사람끼리의 차이보다 꽤 커요. 카메라가 정확히 옆에 있는지, 귀가 가려지지 않았는지 확인해 보세요.";
-    p(`앱의 평균 오차 ${m}° ↔ 사람 평가자 두 명 사이의 평균 차이 ${RATER_DIFF}°. ${verdict}`);
-  }
-
-  // 2) CVA를 적었다면 92명 중 어디쯤인지
-  const cvas = entries.map((e) => e.cva).filter((v) => v != null && Number.isFinite(v));
-  if (cvas.length) {
-    const avg = round1(cvas.reduce((s, v) => s + v, 0) / cvas.length);
-    const pr = Math.round(percentileRank(REF.values, avg));
-    p(`적은 CVA 평균 ${avg}° (${cvas.length}개) → 참고 집단 92명 중 CVA가 이보다 작은(더 거북목인) 사람은 약 ${pr}%예요. 참고 집단 평균은 ${REF.mean}° ± ${REF.sd}°(범위 ${REF.min}~${REF.max}°)이고, 작을수록 거북목이에요.`, "status");
-    const below = CVA_CUTOFFS.filter((c) => avg < c);
-    const cut = `${CVA_CUTOFFS.join("°·")}°`;
-    const share48 = Math.round(shareBelow(REF.values, 48));
-    const where =
-      below.length === CVA_CUTOFFS.length ? `연구마다 다른 거북목 기준선(${cut}) 모두보다 작아요.`
-        : below.length ? `거북목 기준선(${cut}) 중 ${below.join("°·")}°보다 작아요. 어느 기준을 쓰느냐에 따라 판정이 달라지는 구간이에요.`
-          : `거북목 기준선(${cut}) 모두보다 커요.`;
-    p(`${where} (참고 집단에서 48° 미만은 ${share48}%)`);
-  } else {
-    p(`참고 집단(성인 92명, 앉은 자세)의 CVA는 평균 ${REF.mean}° ± ${REF.sd}°이고, ${Math.round(shareBelow(REF.values, 48))}%가 48° 미만(거북목 기준 중 하나)이었어요. CVA 칸을 채우면 비교해 줘요.`);
-  }
-  p("앱의 목 각도와 CVA는 기준점이 달라서 서로 바꿔 계산할 수 없어요. (90 − CVA ≠ 앱 각도)", "hint");
-  $("v-reference").replaceChildren(...lines);
-  $("v-reference-source").textContent = `참고 데이터: ${REFERENCE_SOURCE}`;
 }
 
 function renderVerify() {
@@ -926,25 +973,14 @@ function renderVerify() {
       input.addEventListener("input", () => {
         const v = input.value === "" ? null : Number(input.value);
         entry.manual = v != null && Number.isFinite(v) ? v : null;
-        store.save("verify", entries);
+        saveList("verify", entries);
         showErr();
-        updateVerifyMae();
-      });
-      const cvaInput = el("input", {
-        type: "number", inputmode: "decimal", step: "any", min: "0", max: "90",
-        "aria-label": `${i + 1}번 각도기로 잰 CVA (선택)`,
-      });
-      if (entry.cva != null) cvaInput.value = entry.cva;
-      cvaInput.addEventListener("input", () => {
-        const v = cvaInput.value === "" ? null : Number(cvaInput.value);
-        entry.cva = v != null && Number.isFinite(v) ? v : null;
-        store.save("verify", entries);
         updateVerifyMae();
       });
       const del = el("button", {
         class: "x", type: "button", text: "✕", "aria-label": `${i + 1}번 기록 지우기`,
         onclick: () => {
-          store.save("verify", entries.filter((e) => e !== entry));
+          saveList("verify", entries.filter((e) => e !== entry));
           renderVerify();
         },
       });
@@ -953,23 +989,22 @@ function renderVerify() {
         el("td", { text: entry.appAngle }),
         el("td", {}, input),
         errCell,
-        el("td", {}, cvaInput),
         el("td", {}, del),
       ]);
     }),
   );
   if (!entries.length) {
-    body.append(el("tr", {}, el("td", { colspan: "6", text: "아직 기록이 없어요.", style: "text-align:center" })));
+    body.append(el("tr", {}, el("td", { colspan: "5", text: "아직 기록이 없어요.", style: "text-align:center" })));
   }
   updateVerifyMae();
 }
 
 $("v-csv").addEventListener("click", () => {
-  download(`자세_정확도검증_${stampForFile(localStamp())}.csv`, verifyCsv(getVerify()));
+  download(`${filePrefix(testMark())}_정확도검증_${stampForFile(localStamp())}.csv`, verifyCsv(getVerify()));
 });
 $("v-clear").addEventListener("click", () => {
   if (!getVerify().length || !window.confirm("검증 기록을 모두 지울까요?")) return;
-  store.save("verify", []);
+  saveList("verify", []);
   renderVerify();
 });
 
@@ -1055,6 +1090,7 @@ function standStep() {
   openPrep({
     title: `${position}번째 측정`,
     instruction: `독서대를 ${angle}°로 맞추고 시작을 누르세요`,
+    keepSide: run.baseline !== undefined, // 두 번째 각도부터는 같은 쪽을 계속 잰다
     onStart: async () => {
       // 기준 자세는 첫 측정 전에 한 번만 잰다 (같은 학생·같은 카메라 자리이므로 모든 각도에 같이 쓴다)
       if (run.baseline === undefined) run.baseline = run.wantBaseline ? await runBaseline() : null;
@@ -1127,6 +1163,7 @@ $("c-next").addEventListener("click", () => {
   // 모든 각도를 다 쟀다 → 추천을 계산하고 저장한다
   const record = {
     id: newId(),
+    ...testMark(),
     date: localStamp(),
     code: run.code,
     threshold: run.threshold,
@@ -1137,7 +1174,7 @@ $("c-next").addEventListener("click", () => {
     results: run.results,
     analysis: analyzeStand(run.results, meanAbsError(getVerify())),
   };
-  const saved = store.save("stands", [record, ...getStands()]);
+  const saved = saveList("stands", [record, ...getStands()]);
   standRun = null;
   showStandResult(record, saved);
 });
@@ -1206,7 +1243,7 @@ function showStandResult(run, saved = true) {
 }
 
 $("r-csv").addEventListener("click", () => {
-  if (shownStand) download(`자세_독서대추천_${fileSafe(shownStand.code)}_${stampForFile(shownStand.date)}.csv`, standCsv(shownStand));
+  if (shownStand) download(`${filePrefix(shownStand)}_독서대추천_${fileSafe(shownStand.code)}_${stampForFile(shownStand.date)}.csv`, standCsv(shownStand));
 });
 
 // ---------------- 그래프 (SVG) ----------------
@@ -1347,13 +1384,15 @@ function drawStandChart(run) {
 
 // ---------------- 지난 기록 ----------------
 
+const testTag = (x) => (x.test ? el("span", { class: "tag", text: "테스트" }) : null);
+
 function openHistory() {
   show("history");
   const sessions = getSessions();
   $("h-sessions").replaceChildren(
     ...sessions.map((s) =>
       el("li", {}, [
-        el("div", { text: `${s.code} · ${s.condition} · 알림 ${s.mode}` }),
+        el("div", {}, [`${s.code} · ${s.condition} · 알림 ${s.mode}`, testTag(s)]),
         el("div", {
           class: "meta",
           text: `${s.startedAt} · ${mmss(s.summary.totalSec)} · 평균 ${deg(s.summary.meanAngle)} · 유효 ${pct(s.summary.validPct)}`,
@@ -1364,7 +1403,7 @@ function openHistory() {
             class: "btn small danger", type: "button", text: "지우기",
             onclick: () => {
               if (!window.confirm("이 기록을 지울까요?")) return;
-              store.save("sessions", getSessions().filter((x) => x.id !== s.id));
+              saveList("sessions", getSessions().filter((x) => x.id !== s.id));
               openHistory();
             },
           }),
@@ -1378,7 +1417,10 @@ function openHistory() {
   $("h-stands").replaceChildren(
     ...stands.map((r) =>
       el("li", {}, [
-        el("div", { text: `${r.code} · ${[...r.results].map((x) => x.standAngle).sort((p, q) => p - q).map((x) => `${x}°`).join(", ")}` }),
+        el("div", {}, [
+          `${r.code} · ${[...r.results].map((x) => x.standAngle).sort((p, q) => p - q).map((x) => `${x}°`).join(", ")}`,
+          testTag(r),
+        ]),
         el("div", {
           class: "meta",
           text: `${r.date} · 추천 ${deg(r.analysis.best?.standAngle ?? null)} · 추정 최적 ${r.analysis.fit.x == null ? "없음" : `${r.analysis.fit.x}°`}`,
@@ -1387,13 +1429,13 @@ function openHistory() {
           el("button", { class: "btn small", type: "button", text: "결과 보기", onclick: () => showStandResult(r) }),
           el("button", {
             class: "btn small", type: "button", text: "CSV",
-            onclick: () => download(`자세_독서대추천_${fileSafe(r.code)}_${stampForFile(r.date)}.csv`, standCsv(r)),
+            onclick: () => download(`${filePrefix(r)}_독서대추천_${fileSafe(r.code)}_${stampForFile(r.date)}.csv`, standCsv(r)),
           }),
           el("button", {
             class: "btn small danger", type: "button", text: "지우기",
             onclick: () => {
               if (!window.confirm("이 결과를 지울까요?")) return;
-              store.save("stands", getStands().filter((x) => x.id !== r.id));
+              saveList("stands", getStands().filter((x) => x.id !== r.id));
               openHistory();
             },
           }),
@@ -1407,13 +1449,21 @@ function openHistory() {
 $("h-summary-csv").addEventListener("click", () => {
   const sessions = getSessions();
   if (!sessions.length) return window.alert("아직 측정한 세션이 없어요.");
-  download(`자세_세션요약_${stampForFile(localStamp())}.csv`, sessionsSummaryCsv([...sessions].reverse()));
+  download(`${filePrefix(testMark())}_세션요약_${stampForFile(localStamp())}.csv`, sessionsSummaryCsv([...sessions].reverse()));
 });
 $("h-clear").addEventListener("click", () => {
   if (!window.confirm("측정 세션과 독서대 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
-  store.save("sessions", []);
-  store.save("stands", []);
+  saveList("sessions", []);
+  saveList("stands", []);
   openHistory();
+});
+
+// ---------------- 테스트 모드 ----------------
+
+$("opt-test").checked = false; // 새로 고침 때 브라우저가 체크를 되살리지 않게
+$("opt-test").addEventListener("change", () => {
+  testMode = $("opt-test").checked;
+  $("test-banner").hidden = !testMode;
 });
 
 // ---------------- 시작 ----------------

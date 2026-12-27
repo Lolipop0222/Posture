@@ -101,6 +101,13 @@ export function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+/** 한쪽(left/right)의 귀와 어깨 랜드마크 */
+export function sidePoints(landmarks, side) {
+  return side === "left"
+    ? { side, ear: landmarks[LM.LEFT_EAR], shoulder: landmarks[LM.LEFT_SHOULDER] }
+    : { side, ear: landmarks[LM.RIGHT_EAR], shoulder: landmarks[LM.RIGHT_SHOULDER] };
+}
+
 /**
  * 카메라 쪽에 보이는 면(왼쪽/오른쪽)을 고른다.
  * 옆에서 찍으면 한쪽 귀·어깨만 잘 보이므로, 귀와 어깨의 visibility 합이 더 큰 쪽을 쓴다.
@@ -110,9 +117,50 @@ export function pickSide(landmarks) {
   const vis = (i) => landmarks[i]?.visibility ?? 0;
   const left = vis(LM.LEFT_EAR) + vis(LM.LEFT_SHOULDER);
   const right = vis(LM.RIGHT_EAR) + vis(LM.RIGHT_SHOULDER);
-  return left >= right
-    ? { side: "left", ear: landmarks[LM.LEFT_EAR], shoulder: landmarks[LM.LEFT_SHOULDER] }
-    : { side: "right", ear: landmarks[LM.RIGHT_EAR], shoulder: landmarks[LM.RIGHT_SHOULDER] };
+  return sidePoints(landmarks, left >= right ? "left" : "right");
+}
+
+/** 한쪽의 귀와 어깨가 둘 다 잘 보이는가 */
+function sideVisible(landmarks, side) {
+  const { ear, shoulder } = sidePoints(landmarks, side);
+  return (ear?.visibility ?? 0) >= MIN_VISIBILITY && (shoulder?.visibility ?? 0) >= MIN_VISIBILITY;
+}
+
+/**
+ * 재는 쪽 고정기.
+ * 프레임마다 쪽을 새로 고르면, 양쪽 visibility가 비슷할 때 왼쪽·오른쪽을 왔다 갔다 하면서
+ * 자세는 그대로인데 각도만 튄다. 그래서 처음 10프레임(약 1초) 동안의 visibility를 더해
+ * 큰 쪽을 고른 뒤, 그 쪽을 끝까지 유지한다.
+ */
+export const SIDE_VOTE_FRAMES = 10;
+export class SideLock {
+  constructor() {
+    this.reset();
+  }
+  /** 처음부터 다시 정한다 (카메라를 새로 열 때) */
+  reset() {
+    this.side = null;    // 지금 재는 쪽
+    this.locked = false; // 고정됐는가
+    this.votes = { left: 0, right: 0, frames: 0 };
+  }
+  /** 프레임을 하나 보고 재는 쪽을 돌려준다. 고정된 뒤에는 무엇을 보든 바뀌지 않는다 */
+  update(landmarks) {
+    if (this.locked || !landmarks || landmarks.length < 13) return this.side;
+    // 귀·어깨가 한쪽도 제대로 안 보이는 프레임은 세지 않는다
+    if (!sideVisible(landmarks, "left") && !sideVisible(landmarks, "right")) return this.side;
+    const vis = (i) => landmarks[i]?.visibility ?? 0;
+    this.votes.left += vis(LM.LEFT_EAR) + vis(LM.LEFT_SHOULDER);
+    this.votes.right += vis(LM.RIGHT_EAR) + vis(LM.RIGHT_SHOULDER);
+    this.votes.frames += 1;
+    this.side = this.votes.left >= this.votes.right ? "left" : "right";
+    if (this.votes.frames >= SIDE_VOTE_FRAMES) this.locked = true;
+    return this.side;
+  }
+  /** 사용자가 직접 반대쪽으로 바꾼다 */
+  flip() {
+    this.side = this.side === "left" ? "right" : "left";
+    this.locked = true;
+  }
 }
 
 /**
@@ -126,15 +174,19 @@ export function pickSide(landmarks) {
  * @param {number} width  영상 가로 픽셀
  * @param {number} height 영상 세로 픽셀
  * @param {number|null} [tiltDeg] 카메라 기울기(도). 모르면 null → 보정하지 않음
- * @returns {{ok:false, reason:string} | {ok:true, angle:number, side:string, up:{x:number,y:number},
+ * @param {"left"|"right"|null} [side] 재는 쪽(SideLock이 고정한 쪽). null이면 이 프레임에서 더 잘 보이는 쪽
+ * @returns {{ok:false, reason:string, otherOk?:boolean} | {ok:true, angle:number, side:string, up:{x:number,y:number},
  *            sideRatio:number|null, ear:{x:number,y:number}, shoulder:{x:number,y:number}}}
  */
-export function measureNeck(landmarks, width, height, tiltDeg = null) {
+export function measureNeck(landmarks, width, height, tiltDeg = null, side = null) {
   if (!landmarks || landmarks.length < 13) return { ok: false, reason: "사람이 보이지 않아요" };
-  const { side, ear, shoulder } = pickSide(landmarks);
+  const picked = side ? sidePoints(landmarks, side) : pickSide(landmarks);
+  const { ear, shoulder } = picked;
   if (!ear || !shoulder) return { ok: false, reason: "사람이 보이지 않아요" };
-  if ((ear.visibility ?? 0) < MIN_VISIBILITY) return { ok: false, reason: "귀가 잘 보이지 않아요" };
-  if ((shoulder.visibility ?? 0) < MIN_VISIBILITY) return { ok: false, reason: "어깨가 잘 보이지 않아요" };
+  // otherOk: 고정한 쪽은 안 보이는데 반대쪽은 잘 보이는가 (돌아앉은 경우 안내용)
+  const otherOk = sideVisible(landmarks, picked.side === "left" ? "right" : "left");
+  if ((ear.visibility ?? 0) < MIN_VISIBILITY) return { ok: false, reason: "귀가 잘 보이지 않아요", otherOk };
+  if ((shoulder.visibility ?? 0) < MIN_VISIBILITY) return { ok: false, reason: "어깨가 잘 보이지 않아요", otherOk };
 
   const earPx = { x: ear.x * width, y: ear.y * height };
   const shoulderPx = { x: shoulder.x * width, y: shoulder.y * height };
@@ -142,7 +194,7 @@ export function measureNeck(landmarks, width, height, tiltDeg = null) {
   return {
     ok: true,
     angle: neckAngleDeg(earPx, shoulderPx, up),
-    side,
+    side: picked.side,
     up,
     sideRatio: sideViewRatio(landmarks, width, height, earPx, shoulderPx),
     ear: earPx,
