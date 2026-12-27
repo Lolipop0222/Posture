@@ -10,13 +10,14 @@ import {
 import { tiltFromGravity } from "../js/tilt.js";
 import { fitQuadratic, quadraticMinimum, estimateBestAngle, evalQuadratic } from "../js/quadfit.js";
 import {
-  summarize, analyzeStand, meanAbsError, toCsv, sessionCsv, standCsv,
+  analyzeStand, discomfortOf, meanAbsError, toCsv, sessionCsv, standCsv,
   verifyCsv,
 } from "../js/stats.js";
 import {
-  SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, experimentCsv, experimentSummaryCsv,
+  SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, experimentCsv, experimentSummaryCsv, allSecondsCsv,
 } from "../js/experiment.js";
-import { fakeAngle, fakeHidden, fakeLandmarks, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
+import { compareConditions, comparisonCsv } from "../js/compare.js";
+import { fakeAngle, fakeHidden, fakeLandmarks, exampleSessions, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
 
 /** 두 수가 거의 같은지 (컴퓨터 계산의 아주 작은 오차는 봐준다) */
 function near(actual, expected, tolerance = 1e-6, what = "값") {
@@ -35,6 +36,15 @@ function landmarks(spec) {
   const list = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, visibility: 0 }));
   for (const [index, value] of Object.entries(spec)) list[index] = value;
   return list;
+}
+
+/** 비교 시험용 측정 하나 (10분, 유효 100%) */
+function exp(code, alertOn, meanAngle, extra = {}) {
+  return {
+    kind: "exp", code, alertOn, standAngle: null, threshold: 23, plannedSec: 600, discomfort: 3,
+    summary: { totalSec: 600, validPct: 100, retry: false, meanAngle, overPct: 10, slouchCount: 1 },
+    ...extra,
+  };
 }
 
 /** from초부터 to초까지 0.1초마다 같은 각도를 넣는다 → 울린 횟수, 알림이 보인 적이 있는지 */
@@ -212,27 +222,6 @@ export const cases = [
   }],
 
   // ---------- 요약 통계 ----------
-  ["요약: 평균, 기준 이상 비율, 유효 비율 (측정 불가는 뺀다)", () => {
-    const records = [
-      { t: 1, angle: 10, valid: true, alert: false },
-      { t: 2, angle: 20, valid: true, alert: false },
-      { t: 3, angle: null, valid: false, alert: false },
-      { t: 4, angle: 30, valid: true, alert: true },
-      { t: 5, angle: 40, valid: true, alert: true },
-    ];
-    const s = summarize(records, 20, 1);
-    same(s.totalSec, 5, "전체 시간");
-    near(s.meanAngle, 25, 1e-9, "평균");
-    near(s.overPct, 75, 1e-9, "기준 이상 비율"); // 20, 30, 40 → 4개 중 3개
-    near(s.validPct, 80, 1e-9, "유효 비율");
-    same(s.alertCount, 1, "알림 횟수");
-  }],
-  ["요약: 측정 가능한 초가 없으면 평균은 없음(null)", () => {
-    const s = summarize([{ t: 1, angle: null, valid: false, alert: false }], 20, 0);
-    same(s.meanAngle, null);
-    same(s.overPct, null);
-    same(s.validPct, 0);
-  }],
   // ---------- 비교 실험(2단계): 숙임 기준, 횟수, 알림 ----------
   ["숙임 기준: 바른 자세 각도 + 추가 각도", () => {
     same(slouchThreshold(8.2), 23.2, "기본 15도");
@@ -338,7 +327,7 @@ export const cases = [
     const csv = experimentCsv(base);
     same(csv.charCodeAt(0), 0xfeff, "BOM");
     const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
-    for (const want of ["데이터 종류,실제 측정", "독서대 각도(도),45", "알림,있음", "몇 번째 측정,2", "숙임 기준(도),23", "목·어깨 불편함(1~5),3"]) {
+    for (const want of ["데이터 종류,실제 측정", "측정 종류,실험 측정", "독서대 각도(도),45", "알림,있음", "몇 번째 측정,2", "숙임 기준(도),23", "목·어깨 불편함(1~5),3"]) {
       same(lines.includes(want), true, want);
     }
     same(lines.slice(-3), ["경과 시간(초),목 각도(도),측정 가능(1/0),기준 초과(1/0),알림(1/0),카메라 기울기(도)", "1,21.5,1,0,0,2.1", "2,25,1,1,1,2.1"]);
@@ -346,46 +335,112 @@ export const cases = [
     const rows = experimentSummaryCsv([base, off]).replace("\uFEFF", "").trim().split("\r\n").map((l) => l.split(","));
     same(rows.length, 3, "줄 수");
     same(rows.every((r) => r.length === rows[0].length), true, "열 개수");
-    same(rows[2].slice(0, 6), ["테스트(가짜 데이터)", "A", "평평", "", "없음", "2"]);
+    same(rows[2].slice(0, 7), ["테스트(가짜 데이터)", "실험 측정", "A", "평평", "", "없음", "2"]);
+  }],
+
+  ["CSV: 전체 1초 기록은 모든 측정을 한 표로 이어 붙인다", () => {
+    const one = { kind: "exp", code: "A", standAngle: null, alertOn: false, round: 1, startedAt: "t", threshold: 23, records: [[1, 10, 1, 0, 0, null], [2, 25, 1, 1, 0, null]] };
+    const lines = allSecondsCsv([one, { ...one, kind: "stand", standAngle: 45, records: [[1, 9, 1, 0, 0, 1.5]] }]).replace("\uFEFF", "").trim().split("\r\n");
+    same(lines.length, 4, "줄 수");
+    same(lines[2], "실제 측정,실험 측정,A,평평,없음,1,t,23,2,25,1,1,0,");
+    same(lines[3], "실제 측정,각도 추천,A,독서대 45°,없음,1,t,23,1,9,1,0,0,1.5");
+  }],
+
+  // ---------- 두 조건 비교(3단계) ----------
+  ["비교: 참여자별 차이와 전체 평균 (측정을 많이 한 사람도 한 명으로 센다)", () => {
+    const r = compareConditions([
+      exp("A", false, 30), exp("A", false, 20), exp("A", true, 15), // A: 25 → 15
+      exp("B", false, 20), exp("B", true, 22),                      // B: 20 → 22
+    ], "alert", "meanAngle");
+    same(r.rows.map((x) => [x.code, x.a, x.b, x.diff]), [["A", 25, 15, -10], ["B", 20, 22, 2]]);
+    same(r.mean, { a: 22.5, b: 18.5, diff: -4 }, "전체 평균");
+    same([r.lower, r.higher], [1, 1], "줄어든 사람, 늘어난 사람");
+  }],
+  ["비교: 다른 조건이 같은 측정끼리만 짝짓는다", () => {
+    const mixed = [exp("A", false, 30, { standAngle: null }), exp("A", true, 10, { standAngle: 45 })];
+    const r = compareConditions(mixed, "alert", "meanAngle");
+    same([r.rows.length, r.mean], [0, null], "평평+알림 없음 vs 독서대+알림 있음");
+    same(r.missing, [{ code: "A", reason: "책 놓는 방법이 같은 짝이 없어요" }]);
+    const four = [...mixed, exp("A", true, 24, { standAngle: null }), exp("A", false, 14, { standAngle: 45 })];
+    same(compareConditions(four, "alert", "meanAngle").rows[0], { code: "A", a: 22, b: 17, diff: -5, mixedThreshold: false }, "평평 30→24, 독서대 14→10");
+    same(compareConditions(four, "book", "meanAngle").rows[0], { code: "A", a: 27, b: 12, diff: -15, mixedThreshold: false }, "책 비교");
+  }],
+  ["비교: 유효 70% 미만, 계획의 절반도 못 잰 측정, 각도 추천 측정은 뺀다", () => {
+    const bad = exp("A", true, 5);
+    bad.summary.retry = true;
+    const r = compareConditions([
+      exp("A", false, 30), bad, exp("A", true, 6, { plannedSec: 1201 }), exp("A", true, 7, { kind: "stand" }),
+    ], "alert", "meanAngle");
+    same([r.rows.length, r.excluded], [0, 2]);
+    same(r.missing[0].reason, "'알림 있음' 측정이 없어요");
+    same(compareConditions([exp("A", false, 30), exp("A", true, 6, { plannedSec: 1200 })], "alert", "meanAngle").rows.length, 1, "딱 절반은 씀");
+  }],
+  ["비교: 횟수는 잰 시간 10분당으로 바꾼다, 불편함을 안 넣은 측정은 그 값에서만 뺀다", () => {
+    const off = exp("A", false, 30, { discomfort: null });
+    off.summary.slouchCount = 6; // 600초 → 10분당 6회
+    const on = exp("A", true, 20);
+    on.summary.totalSec = 1200;
+    on.summary.validPct = 75;    // 잰 시간 900초(15분)에 3회 → 10분당 2회
+    on.summary.slouchCount = 3;
+    same(compareConditions([off, on], "alert", "slouch").rows[0].diff, -4);
+    same(compareConditions([off, on], "alert", "discomfort").rows.length, 0, "불편함");
+    same(compareConditions([off, { ...on, threshold: 30 }], "alert", "slouch").rows[0].mixedThreshold, true, "기준이 다르면 표시");
+    same(compareConditions([off, { ...on, threshold: 30 }], "alert", "meanAngle").rows[0].mixedThreshold, false, "평균 각도는 기준과 상관없음");
+  }],
+  ["비교: 예시 기록과 비교 표 CSV", () => {
+    const list = exampleSessions();
+    same(list.every((s) => s.test === true), true, "모두 테스트 표시");
+    const r = compareConditions(list, "alert", "meanAngle");
+    same([r.rows.length, r.lower, r.higher], [4, 3, 1]);
+    const d = compareConditions(list, "alert", "discomfort").mean;
+    same([d.a, d.b, d.diff], [3.3, 2.5, -0.8], "표의 차이가 눈으로 뺀 값과 같다");
+    const lines = comparisonCsv(list, "alert", true).replace("\uFEFF", "").trim().split("\r\n");
+    same(lines.length, 1 + 4 * 5, "값 4가지 × (4명 + 평균)");
+    same(lines[1], "테스트(가짜 데이터),평균 목 각도,°,A,27,19,-8");
   }],
 
   // ---------- 독서대 추천 판단 ----------
   ["추천: 평균 목 각도가 가장 작은 각도 + 추정 최적 각도", () => {
     const a = analyzeStand([
-      { standAngle: 30, order: 2, meanAngle: 25, overPct: 80, validPct: 95, comfort: 3 },
-      { standAngle: 45, order: 1, meanAngle: 15, overPct: 20, validPct: 95, comfort: 4 },
-      { standAngle: 60, order: 3, meanAngle: 25, overPct: 70, validPct: 95, comfort: 3 },
+      { standAngle: 30, order: 2, meanAngle: 25, overPct: 80, validPct: 95, discomfort: 3 },
+      { standAngle: 45, order: 1, meanAngle: 15, overPct: 20, validPct: 95, discomfort: 2 },
+      { standAngle: 60, order: 3, meanAngle: 25, overPct: 70, validPct: 95, discomfort: 3 },
     ], null);
     same(a.best.standAngle, 45, "추천");
     same(a.fit.status, "ok", "추정 상태");
     near(a.fit.x, 45, 0.05, "추정 최적");
     same(a.verifyError, null, "검증 기록 없음");
-    same(a.withinError, false, "오차 판단");
-    same(a.comfortWarning, null, "편안함 경고");
+    same(a.verdict, "unknown", "검증 기록이 없으면 판단 못 함");
+    same(a.discomfortWarning, null, "불편함 경고");
     same(a.lowTrust, [], "신뢰 낮음");
   }],
   ["추천: 1등과 2등 차이가 검증 오차보다 작으면 표시한다", () => {
     const rows = [
-      { standAngle: 30, order: 1, meanAngle: 16, overPct: 0, validPct: 95, comfort: 3 },
-      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 95, comfort: 3 },
-      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 95, comfort: 3 },
+      { standAngle: 30, order: 1, meanAngle: 16, overPct: 0, validPct: 95, discomfort: 3 },
+      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 95, discomfort: 3 },
+      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 95, discomfort: 3 },
     ];
-    same(analyzeStand(rows, 2.5).withinError, true, "오차 2.5°");
-    same(analyzeStand(rows, 0.5).withinError, false, "오차 0.5°");
+    const gap = analyzeStand(rows, null).gap;
+    same(analyzeStand(rows, gap + 0.5).verdict, "unclear", "오차가 더 큼");
+    same(analyzeStand(rows, gap - 0.5).verdict, "clear", "오차가 더 작음");
+    same(analyzeStand(rows, gap).verdict, "clear", "차이와 오차가 같으면 '작다'가 아님");
+    const tie = rows.map((x) => ({ ...x, meanAngle: 15 }));
+    same(analyzeStand(tie, null).verdict, "unclear", "똑같으면 오차를 몰라도 뚜렷하지 않음");
   }],
-  ["추천: 추천 각도의 편안함이 다른 각도보다 2점 이상 낮으면 경고", () => {
+  ["추천: 추천 각도가 다른 각도보다 2점 이상 더 불편하면 경고", () => {
     const a = analyzeStand([
-      { standAngle: 30, order: 1, meanAngle: 20, overPct: 0, validPct: 95, comfort: 5 },
-      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 95, comfort: 3 },
-      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 95, comfort: 4 },
+      { standAngle: 30, order: 1, meanAngle: 20, overPct: 0, validPct: 95, discomfort: 1 },
+      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 95, discomfort: 3 },
+      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 95, discomfort: 2 },
     ], null);
-    same(a.comfortWarning, { standAngle: 30, comfort: 5 });
+    same(a.discomfortWarning, { standAngle: 30, discomfort: 1 });
+    same([discomfortOf({ comfort: 5 }), discomfortOf({ comfort: 1 }), discomfortOf({})], [1, 5, null], "예전 편안함 점수는 뒤집기");
   }],
   ["추천: 유효 데이터 70% 미만은 '신뢰 낮음', 평균이 없는 측정은 순위에서 뺀다", () => {
     const a = analyzeStand([
-      { standAngle: 30, order: 1, meanAngle: null, overPct: null, validPct: 0, comfort: 3 },
-      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 69.9, comfort: 3 },
-      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 70, comfort: 3 },
+      { standAngle: 30, order: 1, meanAngle: null, overPct: null, validPct: 0, discomfort: 3 },
+      { standAngle: 45, order: 2, meanAngle: 15, overPct: 0, validPct: 69.9, discomfort: 3 },
+      { standAngle: 60, order: 3, meanAngle: 25, overPct: 0, validPct: 70, discomfort: 3 },
     ], null);
     same(a.lowTrust, [30, 45], "신뢰 낮음");
     same(a.best.standAngle, 45, "추천");
@@ -491,18 +546,6 @@ export const cases = [
     same(median([10, 30]), 20, "짝수 개");
     same(median([]), null, "없음");
   }],
-  ["요약: 기준 자세 대비 = 평균 목 각도 − 기준 자세, 카메라 기울기 평균", () => {
-    const records = [
-      { t: 1, angle: 20, valid: true, alert: false, tilt: 2 },
-      { t: 2, angle: 30, valid: true, alert: false, tilt: 4 },
-      { t: 3, angle: null, valid: false, alert: false, tilt: null },
-    ];
-    const s = summarize(records, 20, 0, 12);
-    same(s.baseline, 12, "기준 자세");
-    same(s.meanDelta, 13, "기준 대비 (25 − 12)");
-    same(s.meanTilt, 3, "기울기 평균");
-    same(summarize(records, 20, 0).meanDelta, null, "기준 자세 없음");
-  }],
 
   // ---------- CSV ----------
   ["CSV: 쉼표·따옴표가 든 칸은 따옴표로 감싼다", () => {
@@ -539,21 +582,16 @@ export const cases = [
     same(lines.includes("1초 대표값,그 1초 동안 잰 값의 평균"), true, "예전 방식");
     same(lines.at(-1), "1,10,,1,0,");
   }],
-  ["CSV: 독서대 추천 파일의 열", () => {
-    const csv = standCsv({
-      code: "B",
-      results: [{ standAngle: 45, order: 1, meanAngle: 15, overPct: 20, validPct: 95, comfort: 4 }],
-      analysis: { fit: { x: 44.8 } },
-    });
-    const lines = csv.replace("\uFEFF", "").trim().split("\r\n");
-    same(lines[0].split(",").length, 11, "열 개수");
-    same(lines[1], "B,45,1,15,20,4,95,44.8,안 잼,,실제 측정");
-    const withBase = standCsv({
-      code: "B", baseline: 9,
-      results: [{ standAngle: 45, order: 1, meanAngle: 15, overPct: 20, validPct: 95, comfort: 4 }],
-      analysis: { fit: { x: null } },
-    });
-    same(withBase.replace("\uFEFF", "").trim().split("\r\n")[1], "B,45,1,15,20,4,95,추정 안 함,9,6,실제 측정", "기준 자세 있음");
+  ["CSV: 각도 추천 파일", () => {
+    const run = { code: "B", results: [
+      { standAngle: 60, order: 1, meanAngle: 20, overPct: 30, validPct: 95, discomfort: 3 },
+      { standAngle: 45, order: 2, meanAngle: 15, overPct: 20, validPct: 95, discomfort: 2 },
+      { standAngle: 30, order: 3, meanAngle: 25, overPct: 60, validPct: 95, comfort: 1 },
+    ] };
+    const lines = standCsv(run, analyzeStand(run.results, 2)).replace("\uFEFF", "").trim().split("\r\n");
+    same(lines[0].split(",").length, lines[1].split(",").length, "열 개수");
+    same(lines[1].startsWith("실제 측정,B,30,3,25,60,5,95,,5,2,평균 오차보다 작지 않음,"), true, lines[1]);
+    same(lines[2].startsWith("실제 측정,B,45,2,15,20,2,95,추천,5,2,"), true, lines[2]);
   }],
 ];
 

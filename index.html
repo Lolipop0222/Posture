@@ -36,8 +36,8 @@
       <div class="menu">
         <button class="btn primary" type="button" data-go="verify">정확도 검증<small>각도기로 잰 값과 비교</small></button>
         <button class="btn" type="button" data-go="session-setup">실험 측정<small>알림 없음/있음 · 평평/독서대 비교</small></button>
-        <button class="btn" type="button" data-go="stand-setup">각도 추천<small>아직 예전 방식 · 3단계에서 고칠 예정</small></button>
-        <button class="btn" type="button" data-go="history">기록 보기<small>CSV 다시 내려받기</small></button>
+        <button class="btn" type="button" data-go="stand-setup">각도 추천<small>목을 가장 덜 숙이는 독서대 각도</small></button>
+        <button class="btn" type="button" data-go="history">기록 보기<small>조건 비교 표·그래프, CSV</small></button>
       </div>
 
       <p id="recovered" class="info" role="status" hidden></p>
@@ -146,7 +146,6 @@
           <div class="actions">
             <button id="b-retry" class="btn primary" type="button">다시 재기</button>
             <button id="b-back" class="btn" type="button">카메라 다시 맞추기</button>
-            <button id="b-skip" class="btn" type="button">기준 자세 없이 측정 시작</button>
           </div>
         </div>
       </div>
@@ -225,11 +224,17 @@
     <!-- ================= 독서대 추천: 설정 ================= -->
     <section data-screen="stand-setup" hidden>
       <h2>각도 추천</h2>
-      <p class="warn">이 화면은 아직 예전 방식이에요. 3단계에서 새 명세대로 고칠 예정이니, <b>본 실험 기록은 그 뒤에</b> 재 주세요.</p>
-      <p class="hint">독서대 각도마다 짧게 측정해서, 목을 가장 덜 숙이게 하는 각도를 찾아요.
-        이 모드에서는 알림도, 실시간 각도도 보여 주지 않아요.</p>
+      <p class="hint">독서대 각도마다 5분씩 재서, 평균 목 각도가 가장 작은 각도를 찾아요. 순서는 무작위로 정해요. 알림은 울리지 않아요.</p>
+      <div id="t-resume" class="card" hidden>
+        <p id="t-resume-text"></p>
+        <div class="actions">
+          <button id="t-continue" class="btn primary" type="button">이어서 하기</button>
+          <button id="t-discard" class="btn" type="button">버리기</button>
+        </div>
+      </div>
       <form id="form-stand" class="card form">
-        <label>학생 코드 <input id="t-code" type="text" maxlength="12" placeholder="예: A" required autocomplete="off"></label>
+        <label>참여자 코드 <input id="t-code" type="text" maxlength="12" placeholder="예: A" required autocomplete="off" autocapitalize="characters"></label>
+        <p class="hint" id="t-person"></p>
         <fieldset>
           <legend>시험할 독서대 각도 (최소 3개)</legend>
           <div id="t-angles" class="chips"></div>
@@ -238,28 +243,22 @@
             <button id="t-add" class="btn small" type="button">추가</button>
           </div>
         </fieldset>
-        <div class="row2">
-          <label>각도마다 측정 시간(분) <input id="t-minutes" type="number" inputmode="decimal" min="0.05" max="60" step="any" value="3" required></label>
-          <label>기준 각도(°) <input id="t-threshold" type="number" inputmode="decimal" min="1" max="90" step="any" value="20" required></label>
-        </div>
-        <label class="check"><input id="t-shuffle" type="checkbox" checked> 측정 순서를 무작위로 섞기 <span class="hint">(순서 효과 줄이기)</span></label>
-        <label class="check"><input id="t-baseline" type="checkbox" checked> 첫 측정 전에 기준 자세 10초 재기
-          <span class="hint">(모든 각도에 같은 기준을 써요)</span></label>
+        <label>각도마다 측정 시간(분) <input id="t-minutes" type="number" inputmode="decimal" min="0.05" max="60" step="any" value="5" required></label>
         <p id="t-error" class="warn" hidden></p>
         <button class="btn primary" type="submit">시작</button>
       </form>
     </section>
 
-    <!-- ================= 독서대 추천: 편안함 점수 ================= -->
-    <section data-screen="stand-comfort" hidden>
+    <!-- ================= 각도 추천: 불편함 점수 ================= -->
+    <section data-screen="stand-score" hidden>
       <h2 id="c-title"></h2>
-      <p class="instruction">목·어깨가 얼마나 편했나요?</p>
-      <div id="c-scores" class="scores" role="radiogroup" aria-label="편안함 점수">
-        <button type="button" data-score="1">1<small>매우 불편</small></button>
+      <p class="instruction">지금 목·어깨가 얼마나 불편한가요?</p>
+      <div id="c-scores" class="scores" role="radiogroup" aria-label="불편함 점수">
+        <button type="button" data-score="1">1<small>편함</small></button>
         <button type="button" data-score="2">2</button>
         <button type="button" data-score="3">3<small>보통</small></button>
         <button type="button" data-score="4">4</button>
-        <button type="button" data-score="5">5<small>매우 편함</small></button>
+        <button type="button" data-score="5">5<small>매우 불편</small></button>
       </div>
       <p id="c-lowtrust" class="warn" hidden></p>
       <div class="actions">
@@ -270,7 +269,7 @@
 
     <!-- ================= 독서대 추천: 결과 ================= -->
     <section data-screen="stand-result" hidden>
-      <h2>추천 독서대 각도</h2>
+      <h2>각도 추천 결과</h2>
       <p id="r-title" class="hint"></p>
       <div id="r-tiles" class="tiles"></div>
       <div id="r-messages"></div>
@@ -281,7 +280,7 @@
       </div>
       <div class="table-wrap">
         <table id="r-table">
-          <thead><tr><th>독서대(°)</th><th>순서</th><th>평균 목 각도(°)</th><th>기준 이상(%)</th><th>편안함</th><th>유효(%)</th></tr></thead>
+          <thead><tr><th>독서대(°)</th><th>순서</th><th>평균 목 각도(°)</th><th>넘은 시간(%)</th><th>불편함</th><th>유효(%)</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -292,14 +291,58 @@
       </div>
     </section>
 
-    <!-- ================= 지난 기록 ================= -->
+    <!-- ================= 두 조건 비교 ================= -->
+    <section data-screen="compare" hidden>
+      <h2>조건 비교</h2>
+      <div class="form">
+        <fieldset>
+          <legend>무엇을 비교할까요?</legend>
+          <div class="seg" role="radiogroup" aria-label="비교할 조건">
+            <label><input type="radio" name="k-by" value="alert" checked> <span>알림 없음 / 있음</span></label>
+            <label><input type="radio" name="k-by" value="book"> <span>평평 / 독서대</span></label>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>어떤 값으로 볼까요?</legend>
+          <div class="seg" role="radiogroup" aria-label="비교할 값">
+            <label><input type="radio" name="k-metric" value="meanAngle" checked> <span>평균 목 각도</span></label>
+            <label><input type="radio" name="k-metric" value="overPct"> <span>기준을 넘은 시간</span></label>
+            <label><input type="radio" name="k-metric" value="slouch"> <span>10분당 숙인 횟수</span></label>
+            <label><input type="radio" name="k-metric" value="discomfort"> <span>불편함</span></label>
+          </div>
+        </fieldset>
+      </div>
+      <div id="k-notes"></div>
+      <div id="k-card" class="card chart-card">
+        <h3 id="k-title"></h3>
+        <div id="k-chart" class="chart"></div>
+        <div id="k-tooltip" class="tooltip" hidden></div>
+      </div>
+      <div class="table-wrap">
+        <table id="k-table">
+          <thead><tr id="k-head"></tr></thead>
+          <tbody id="k-body"></tbody>
+        </table>
+      </div>
+      <p id="k-unit" class="hint"></p>
+      <p class="hint">다른 조건이 같은 측정끼리만 비교해요. 알림을 비교할 때는 책 놓는 방법이, 책을 비교할 때는 알림이 같은 것끼리 짝지어요.</p>
+      <div class="actions">
+        <button id="k-csv" class="btn primary" type="button">비교 표 CSV</button>
+        <button class="btn" type="button" data-go="history">기록 보기로</button>
+      </div>
+    </section>
+
+    <!-- ================= 기록 보기 ================= -->
     <section data-screen="history" hidden>
       <h2>기록 보기</h2>
-      <h3>실험 측정</h3>
-      <ul id="h-sessions" class="list"></ul>
       <div class="actions">
-        <button id="h-summary-csv" class="btn" type="button">실험 측정 전체 요약 CSV</button>
+        <button class="btn primary" type="button" data-go="compare">조건 비교 (표·그래프)</button>
+        <button id="h-summary-csv" class="btn" type="button">전체 요약 CSV<small>측정마다 한 줄</small></button>
+        <button id="h-seconds-csv" class="btn" type="button">전체 1초 기록 CSV<small>1초마다 한 줄</small></button>
+        <button id="h-example" class="btn" type="button" hidden>예시 기록 넣기<small>테스트 모드 전용 · 지어낸 숫자</small></button>
       </div>
+      <h3>측정 기록</h3>
+      <ul id="h-sessions" class="list"></ul>
       <h3>각도 추천 결과</h3>
       <ul id="h-stands" class="list"></ul>
       <div class="actions">

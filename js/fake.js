@@ -6,6 +6,7 @@
 // ============================================================
 
 import { LM } from "./angle.js";
+import { slouchThreshold, summarizeExperiment } from "./experiment.js";
 
 export const FAKE_WIDTH = 1280;
 export const FAKE_HEIGHT = 720;
@@ -74,4 +75,31 @@ export function drawFakeScene(ctx, landmarks, width, height) {
   ctx.fillStyle = "#ffffff";
   ctx.font = `700 ${Math.round(height * 0.05)}px system-ui, sans-serif`;
   ctx.fillText("테스트 (가짜 데이터)", width * 0.62, height * 0.95);
+}
+
+/**
+ * 비교 화면을 미리 볼 수 있게 만든 예시 기록 (참여자 4명 × 알림 없음/있음, 1분씩).
+ * 숫자는 지어낸 것이다. 테스트 모드에서만 넣을 수 있고 "테스트"로 표시된다.
+ */
+export function exampleSessions() {
+  // [코드, 바른 자세, 알림 없음의 평균, 알림 있음의 평균, 불편함 없음/있음]
+  const people = [["A", 8, 27, 19, 4, 2], ["B", 11, 31, 24, 3, 3], ["C", 6, 18, 20, 2, 2], ["D", 9, 29, 21, 4, 3]];
+  return people.flatMap(([code, upright, off, on, dOff, dOn], i) =>
+    [false, true].map((alertOn) => {
+      const threshold = slouchThreshold(upright);
+      const center = alertOn ? on : off;
+      const records = Array.from({ length: 60 }, (_, k) => {
+        const angle = Math.round((center + 6 * Math.sin((2 * Math.PI * k) / 30)) * 10) / 10;
+        return [k + 1, angle, 1, angle > threshold ? 1 : 0, 0, null];
+      });
+      const slouchCount = center > threshold ? 2 : 1;
+      const stats = { slouchCount, alertCount: alertOn ? slouchCount : 0, ringCount: alertOn ? slouchCount : 0, fixSeconds: alertOn ? [3, 4].slice(0, slouchCount) : [] };
+      return {
+        id: `example-${code}-${alertOn ? "on" : "off"}`, test: true, kind: "exp", code, standAngle: null, alertOn,
+        round: alertOn === (i % 2 === 0) ? 2 : 1, startedAt: "2026-01-01 00:00:00", plannedSec: 60,
+        upright, extra: threshold - upright, threshold, side: "left", tiltMode: "off", model: "가짜 데이터(예시)", resolution: "",
+        stats, summary: summarizeExperiment(records, stats), discomfort: alertOn ? dOn : dOff, records,
+      };
+    }),
+  );
 }

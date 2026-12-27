@@ -4,18 +4,19 @@
 // ============================================================
 
 import { measureNeck, MovingAverage, median, SIDE_VIEW_LIMIT, SideLock, upFromTilt } from "./angle.js";
-import { fakeLandmarks, drawFakeScene, FAKE_WIDTH, FAKE_HEIGHT } from "./fake.js";
+import { fakeLandmarks, drawFakeScene, exampleSessions, FAKE_WIDTH, FAKE_HEIGHT } from "./fake.js";
 import { startTilt, currentTilt, tiltMessage } from "./tilt.js";
 import { evalQuadratic } from "./quadfit.js";
 import {
-  summarize, meanAbsError, analyzeStand, round1, LOW_TRUST_PCT,
+  meanAbsError, discomfortOf, analyzeStand, round1, LOW_TRUST_PCT,
   sessionCsv, verifyCsv, standCsv,
   tiltLabel, sideLabel,
 } from "./stats.js";
 import {
   SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, bookLabel, alertLabel,
-  experimentCsv, experimentSummaryCsv, DEFAULT_EXTRA_DEG, RETRY_PCT,
+  experimentCsv, experimentSummaryCsv, allSecondsCsv, DEFAULT_EXTRA_DEG, RETRY_PCT,
 } from "./experiment.js";
+import { compareConditions, comparisonCsv, COMPARISONS, METRICS } from "./compare.js";
 import * as store from "./storage.js";
 import {
   loadPose, detect, startCamera, stopCamera, cameraIsOn, cameraErrorMessage, MODELS, loadedModel,
@@ -100,7 +101,7 @@ const overlay = $("overlay");
 const stage = $("stage");
 
 /** 카메라가 필요한 화면 */
-const CAMERA_SCREENS = new Set(["prep", "baseline", "measuring", "verify", "stand-comfort"]);
+const CAMERA_SCREENS = new Set(["prep", "baseline", "measuring", "verify", "stand-score"]);
 /** 참여자가 자기 모습을 보지 않도록 카메라 화면을 숨기는 화면 */
 const HIDDEN_CAMERA = new Set(["baseline", "measuring"]);
 
@@ -120,7 +121,7 @@ function show(name) {
     clearFreeze();
   }
   // 카메라 화면은 자세 잡기·검증에서만 보인다. 측정 중에는 숨긴다.
-  stage.hidden = !CAMERA_SCREENS.has(name) || name === "stand-comfort";
+  stage.hidden = !CAMERA_SCREENS.has(name) || name === "stand-score";
   stage.classList.toggle("concealed", HIDDEN_CAMERA.has(name));
   stage.classList.toggle("mirror", source.mirrored());
   stage.classList.toggle("fake", testMode);
@@ -134,7 +135,7 @@ function show(name) {
 }
 
 function goHome() {
-  if (standRun && !window.confirm("독서대 추천 측정을 그만둘까요? 지금까지 잰 각도의 결과는 사라져요.")) return;
+  if (standRun && !window.confirm("각도 추천을 잠깐 멈출까요? 지금까지 잰 각도는 저장되어 있고, '각도 추천'에서 이어서 할 수 있어요.")) return;
   standRun = null;
   show("home");
   $("storage-warning").hidden = store.isPersistent();
@@ -145,6 +146,8 @@ function go(name) {
   if (name === "verify") return openVerify();
   if (name === "history") return openHistory();
   if (name === "session-setup") return openExperimentSetup();
+  if (name === "stand-setup") return openStandSetup();
+  if (name === "compare") return openCompare();
   show(name);
 }
 
@@ -585,10 +588,9 @@ let baselineControl = null; // 실패 화면의 버튼들이 부를 함수들
 
 /**
  * 바르게 앉은 자세를 10초 동안 재서 그 평균을 돌려준다.
- * @param {{canSkip:boolean}} opt canSkip: 재지 않고 넘어갈 수 있는가 (각도 추천에서만)
- * @returns {Promise<{angle:number} | {skipped:true} | {back:true}>} back = 카메라를 다시 맞추러 가기
+ * @returns {Promise<{angle:number} | {back:true}>} back = 카메라를 다시 맞추러 가기
  */
-function runBaseline({ canSkip }) {
+function runBaseline() {
   return new Promise((resolve) => {
     let timer = null;
     const done = (result) => {
@@ -624,16 +626,13 @@ function runBaseline({ canSkip }) {
         $("b-fail").hidden = false;
       }, 200);
     };
-    baselineControl = { retry: begin, skip: () => done({ skipped: true }), back: () => done({ back: true }) };
-    $("b-skip").hidden = !canSkip;
-    $("b-back").hidden = canSkip;
+    baselineControl = { retry: begin, back: () => done({ back: true }) };
     show("baseline");
     wakeOn();
     begin();
   });
 }
 $("b-retry").addEventListener("click", () => baselineControl?.retry());
-$("b-skip").addEventListener("click", () => baselineControl?.skip());
 $("b-back").addEventListener("click", () => baselineControl?.back());
 
 function setAlert(on) {
@@ -644,9 +643,6 @@ function setAlert(on) {
 $("m-stop").addEventListener("click", () => {
   if (measuring && window.confirm("측정을 지금 끝낼까요? 지금까지의 기록은 저장돼요.")) measuring?.finish();
 });
-
-/** 1초별 기록을 summarize(각도 추천용)가 읽는 모양으로 바꾼다 */
-const asObjects = (records) => records.map(([t, angle, valid, , , tilt]) => ({ t, angle, valid: !!valid, alert: false, tilt }));
 
 /** 세션을 저장한다. 같은 id가 있으면 바꾸고, 없으면 목록 맨 앞에 넣는다. @returns {boolean} 브라우저에 저장됐는가 */
 function saveSession(session) {
@@ -665,7 +661,9 @@ const codeInput = () => $("s-code").value.trim().toUpperCase();
 const getPeople = () => store.load(keyOf("people"), {});
 const personOf = (code) => (Object.hasOwn(getPeople(), code) ? getPeople()[code] : null);
 const savePerson = (code, person) => store.save(keyOf("people"), { ...getPeople(), [code]: person });
-const experimentsOf = (code) => getSessions().filter((s) => s.kind === "exp" && s.code === code);
+/** 새 방식(숙임 기준을 쓰는)의 측정만. 1단계 전의 예전 기록은 뺀다 */
+const newSessions = () => getSessions().filter((s) => s.stats != null);
+const experimentsOf = (code) => newSessions().filter((s) => s.code === code);
 
 /** 입력한 참여자에 맞춰 "바른 자세" 칸과 측정 번호를 바꾼다 */
 function syncPerson() {
@@ -742,7 +740,7 @@ function prepareExperiment(cfg) {
 async function runExperiment(cfg) {
   if (cfg.alertOn) prepareSound(); // 버튼을 누른 순간에 불러야 소리가 난다
   if (cfg.measureUpright) {
-    const result = await runBaseline({ canSkip: false });
+    const result = await runBaseline();
     if (result.back) {
       wakeOff();
       return prepareExperiment(cfg);
@@ -847,7 +845,7 @@ function showSummary(session, saved) {
   summarySession = session;
   const m = session.summary;
   $("sum-title").textContent =
-    `${session.code} · ${bookLabel(session)} · ${alertLabel(session)} · ${session.round}번째 · ${session.startedAt}`;
+    `${session.code} · ${bookLabel(session)} · ${session.kind === "stand" ? "각도 추천" : alertLabel(session)} · ${session.round}번째 · ${session.startedAt}`;
   $("sum-tiles").replaceChildren(
     tile("평균 목 각도", m.meanAngle ?? "–", m.meanAngle == null ? "" : "°"),
     tile("기준을 넘은 시간", m.overPct ?? "–", m.overPct == null ? "" : "%", `숙임 기준 ${session.threshold}° (바른 자세 ${session.upright}° + ${session.extra}°)`),
@@ -872,8 +870,8 @@ function showSummary(session, saved) {
 const filePrefix = (x) => (x?.test ? "테스트_자세" : "자세");
 
 function downloadSession(s) {
-  if (s.kind === "exp") {
-    const name = fileSafe(s.code, bookLabel(s).replace(/[ °]/g, ""), alertLabel(s).replace(" ", ""), `${s.round}번째`);
+  if (s.stats) {
+    const name = fileSafe(s.code, bookLabel(s).replace(/[ °]/g, ""), s.kind === "stand" ? "각도추천" : alertLabel(s).replace(" ", ""), `${s.round}번째`);
     return download(`${filePrefix(s)}_${name}_${stampForFile(s.startedAt)}.csv`, experimentCsv(s));
   }
   download(`${filePrefix(s)}_${fileSafe(s.code, s.condition)}_${stampForFile(s.startedAt)}.csv`, sessionCsv(s));
@@ -1183,22 +1181,56 @@ function shuffled(list) {
   return out;
 }
 
+/** 하던 각도 추천을 저장해 둔다 → 중간에 닫혀도 이어서 할 수 있다 */
+const saveRun = () => store.save(keyOf("standRun"), standRun);
+const savedRun = () => store.load(keyOf("standRun"), null);
+
+function syncStandPerson() {
+  const code = $("t-code").value.trim().toUpperCase();
+  const person = code ? personOf(code) : null;
+  $("t-person").textContent = person
+    ? `${code}의 숙임 기준 ${slouchThreshold(person.upright, person.extra)}° (바른 자세 ${person.upright}° + ${person.extra}°)를 그대로 써요.`
+    : `처음 측정하는 참여자는 첫 각도 전에 바른 자세를 10초 재요. (숙임 기준 = 바른 자세 + ${DEFAULT_EXTRA_DEG}°)`;
+}
+$("t-code").addEventListener("input", syncStandPerson);
+
+function openStandSetup() {
+  const run = savedRun();
+  $("t-resume").hidden = !run;
+  if (run) {
+    $("t-resume-text").textContent = `하던 측정이 있어요: ${run.code} · ${run.order.length}개 각도 중 ${run.results.length}개 끝남 · 다음은 독서대 ${run.order[run.index]}°`;
+  }
+  standError("");
+  syncStandPerson();
+  show("stand-setup");
+}
+$("t-continue").addEventListener("click", () => {
+  standRun = savedRun();
+  if (!standRun) return;
+  if (standRun.pending) showStandScore(); // 재기는 끝났고 점수만 남았다
+  else standStep();
+});
+$("t-discard").addEventListener("click", () => {
+  if (!window.confirm("하던 각도 추천을 버릴까요? 이미 잰 각도의 기록은 '기록 보기'에 남아 있어요.")) return;
+  store.save(keyOf("standRun"), null);
+  openStandSetup();
+});
+
 $("form-stand").addEventListener("submit", (e) => {
   e.preventDefault();
+  const code = $("t-code").value.trim().toUpperCase();
+  if (!code) return;
   if (standAngles.length < 3) return standError("독서대 각도를 3개 이상 넣어 주세요.");
+  if (savedRun() && !window.confirm("하던 각도 추천이 있어요. 버리고 새로 시작할까요?")) return;
   standError("");
-  const doShuffle = $("t-shuffle").checked;
   standRun = {
-    code: $("t-code").value.trim(),
-    threshold: numberFrom("t-threshold"),
+    code,
     perSec: Math.max(1, Math.round(numberFrom("t-minutes") * 60)),
-    shuffled: doShuffle,
-    order: doShuffle ? shuffled(standAngles) : [...standAngles],
+    order: shuffled(standAngles), // 순서 때문에 생기는 차이(피로 등)를 줄이려고 무작위로 섞는다
     index: 0,
     results: [],
-    pending: null,
-    wantBaseline: $("t-baseline").checked,
-    baseline: undefined, // 첫 측정 전에 한 번 잰다 (null = 건너뜀)
+    pending: null,  // 방금 잰 각도 (불편함 점수를 기다리는 중)
+    sideChosen: false,
   };
   standStep();
 });
@@ -1206,57 +1238,72 @@ $("form-stand").addEventListener("submit", (e) => {
 /** 지금 순서의 독서대 각도를 안내하고 측정한다 */
 function standStep() {
   const run = standRun;
+  saveRun();
   const angle = run.order[run.index];
   const position = `${run.index + 1}/${run.order.length}`;
+  const keepSide = run.sideChosen && sideLock.locked;
   openPrep({
     title: `${position}번째 측정`,
     instruction: `독서대를 ${angle}°로 맞추고 시작을 누르세요`,
-    keepSide: run.baseline !== undefined, // 두 번째 각도부터는 같은 쪽을 계속 잰다
+    keepSide, // 두 번째 각도부터는 같은 쪽을 계속 잰다
     onStart: async () => {
-      // 기준 자세는 첫 측정 전에 한 번만 잰다 (같은 학생·같은 카메라 자리이므로 모든 각도에 같이 쓴다)
-      if (run.baseline === undefined) {
-        run.baseline = run.wantBaseline ? (await runBaseline({ canSkip: true })).angle ?? null : null;
+      run.sideChosen = true;
+      if (!personOf(run.code)) {
+        const base = await runBaseline();
+        if (base.back) {
+          wakeOff();
+          run.sideChosen = false;
+          return standStep();
+        }
+        savePerson(run.code, { upright: base.angle, extra: DEFAULT_EXTRA_DEG, measuredAt: localStamp() });
       }
-      if (standRun !== run) return;
+      const { upright, extra } = personOf(run.code);
+      const threshold = slouchThreshold(upright, extra);
+      const id = newId();
+      const toSession = (result) => ({
+        id, kind: "stand", code: run.code, standAngle: angle, alertOn: false, round: run.index + 1,
+        startedAt: result.startedAt, plannedSec: run.perSec, upright, extra, threshold,
+        ...measureInfo(result),
+        stats: result.stats,
+        summary: summarizeExperiment(result.records, result.stats),
+        discomfort: null,
+        records: result.records,
+      });
       const result = await runMeasurement({
         durationSec: run.perSec,
-        threshold: run.threshold,
-        alertOn: false, // 이 모드는 측정만 한다
-        label: `${run.code} · 독서대 ${angle}° (${position})`,
+        threshold,
+        alertOn: false, // 각도 추천은 측정만 한다
+        label: `독서대 ${angle}° (${position})`,
+        onSave: (soFar) => store.save(keyOf("draft"), toSession(soFar)),
       });
-      if (standRun !== run) return;
       if (!result.records.length) return standStep();
 
-      const summary = summarize(asObjects(result.records), run.threshold, 0, run.baseline);
-      // 1초별 원자료도 "지난 기록"에서 내려받을 수 있게 세션으로 남긴다
-      saveSession({
-        id: newId(), kind: "stand", startedAt: result.startedAt, code: run.code,
-        condition: `독서대 ${angle}도 (추천 모드)`, mode: "OFF", threshold: run.threshold,
-        holdSec: null, plannedSec: run.perSec, ...measureInfo(result), summary,
-        records: result.records.map(([t, a, valid, , , tilt]) => [t, a, valid, 0, tilt]),
-      });
-      run.model = result.model;
+      const session = toSession(result);
+      if (saveSession(session)) store.save(keyOf("draft"), null);
+      const m = session.summary;
       run.pending = {
-        standAngle: angle, order: run.index + 1, meanAngle: summary.meanAngle,
-        overPct: summary.overPct, validPct: summary.validPct, comfort: null,
+        sessionId: id, standAngle: angle, order: run.index + 1, meanAngle: m.meanAngle,
+        overPct: m.overPct, validPct: m.validPct, discomfort: null,
       };
-      showComfort();
+      saveRun();
+      showStandScore();
     },
   });
 }
 
-function showComfort() {
+function showStandScore() {
   const p = standRun.pending;
   $("c-title").textContent = `독서대 ${p.standAngle}° 측정 끝`;
   for (const b of $("c-scores").querySelectorAll("button")) b.setAttribute("aria-checked", "false");
+  p.discomfort = null;
   $("c-next").disabled = true;
   $("c-next").textContent = standRun.index + 1 < standRun.order.length ? "다음 각도로" : "결과 보기";
   const low = p.validPct < LOW_TRUST_PCT;
   $("c-lowtrust").textContent = low
-    ? `유효 데이터 비율이 ${p.validPct}%로 낮아요(신뢰 낮음). 귀와 어깨가 잘 보이게 카메라를 맞추고 이 각도를 다시 측정하는 것을 권해요.`
+    ? `다시 측정 권장: 유효 데이터가 ${p.validPct}%예요(${LOW_TRUST_PCT}% 미만). 귀와 어깨가 잘 보이게 카메라를 맞추고 이 각도를 다시 재 주세요.`
     : "";
   $("c-lowtrust").hidden = !low;
-  show("stand-comfort");
+  show("stand-score");
 }
 
 for (const b of $("c-scores").querySelectorAll("button")) {
@@ -1264,57 +1311,62 @@ for (const b of $("c-scores").querySelectorAll("button")) {
   b.setAttribute("aria-checked", "false");
   b.addEventListener("click", () => {
     if (!standRun?.pending) return;
-    standRun.pending.comfort = Number(b.dataset.score);
+    standRun.pending.discomfort = Number(b.dataset.score);
     for (const other of $("c-scores").querySelectorAll("button")) other.setAttribute("aria-checked", String(other === b));
     $("c-next").disabled = false;
   });
 }
 
 $("c-redo").addEventListener("click", () => {
-  if (!standRun) return;
-  standRun.pending = null;
+  const run = standRun;
+  if (!run?.pending || !window.confirm("방금 잰 기록은 지워지고 이 각도를 새로 재요. 다시 잴까요?")) return;
+  saveList("sessions", getSessions().filter((s) => s.id !== run.pending.sessionId));
+  run.pending = null;
+  saveRun();
   standStep();
 });
 
 $("c-next").addEventListener("click", () => {
   const run = standRun;
-  if (!run?.pending || run.pending.comfort == null) return;
+  if (!run?.pending || run.pending.discomfort == null) return;
+  const session = getSessions().find((s) => s.id === run.pending.sessionId);
+  if (session) saveSession({ ...session, discomfort: run.pending.discomfort });
   run.results.push(run.pending);
   run.pending = null;
   run.index += 1;
-  if (run.index < run.order.length) return standStep();
+  if (run.index < run.order.length) {
+    saveRun();
+    return standStep();
+  }
 
-  // 모든 각도를 다 쟀다 → 추천을 계산하고 저장한다
+  // 모든 각도를 다 쟀다 → 결과를 저장한다 (추천 판단은 볼 때마다 새로 계산한다)
+  const { upright, extra } = personOf(run.code);
   const record = {
-    id: newId(),
-    ...testMark(),
-    date: localStamp(),
-    code: run.code,
-    threshold: run.threshold,
-    perSec: run.perSec,
-    shuffled: run.shuffled,
-    baseline: run.baseline ?? null,
-    model: run.model ?? "",
-    results: run.results,
-    analysis: analyzeStand(run.results, meanAbsError(getVerify())),
+    id: newId(), ...testMark(), date: localStamp(), code: run.code, perSec: run.perSec,
+    upright, threshold: slouchThreshold(upright, extra), results: run.results,
   };
   const saved = saveList("stands", [record, ...getStands()]);
+  if (saved) store.save(keyOf("standRun"), null);
   standRun = null;
   showStandResult(record, saved);
 });
+
+/**
+ * 추천 판단. 저장해 두지 않고 볼 때마다 지금의 정확도 검증 기록으로 계산한다
+ * → 정확도 검증을 나중에 해도 예전 결과에 바로 반영된다.
+ */
+const analysisOf = (run) => analyzeStand(run.results, meanAbsError(getVerify()));
 
 let shownStand = null;
 
 function showStandResult(run, saved = true) {
   shownStand = run;
-  const a = run.analysis;
-  $("r-title").textContent =
-    `${run.code} · ${run.date} · 기준 각도 ${run.threshold}° · 각도마다 ${mmss(run.perSec)}` +
-    (run.baseline == null ? "" : ` · 기준 자세 ${run.baseline}°`);
+  const a = analysisOf(run);
+  $("r-title").textContent = `${run.code} · ${run.date} · 각도마다 ${mmss(run.perSec)} · 숙임 기준 ${run.threshold}°`;
 
   $("r-tiles").replaceChildren(
     tile("측정한 각도 중 추천", a.best ? a.best.standAngle : "–", a.best ? "°" : "", a.best ? `평균 목 각도 ${a.best.meanAngle}°` : ""),
-    tile("추정 최적 각도", a.fit.x ?? "추정 안 함", a.fit.x == null ? "" : "°", "2차 곡선의 가장 낮은 지점"),
+    tile("2등과의 차이", a.gap ?? "–", a.gap == null ? "" : "°", a.second ? `2등은 독서대 ${a.second.standAngle}°` : ""),
   );
 
   // 안내 문구들
@@ -1322,24 +1374,22 @@ function showStandResult(run, saved = true) {
   const warn = (text) => msgs.push(el("p", { class: "warn", text }));
   const info = (text) => msgs.push(el("p", { class: "info", text }));
   if (!a.best) warn("측정 가능한 데이터가 없어서 추천하지 못했어요. 카메라 위치를 확인하고 다시 측정해 주세요.");
-  if (a.fit.status === "below-range") info("2차 곡선의 가장 낮은 지점이 측정한 범위 안에 없어서 최적 각도를 추정하지 않았어요. 더 낮은 각도도 측정해 보세요.");
-  if (a.fit.status === "above-range") info("2차 곡선의 가장 낮은 지점이 측정한 범위 안에 없어서 최적 각도를 추정하지 않았어요. 더 높은 각도도 측정해 보세요.");
-  if (a.fit.status === "too-few") info("평균 목 각도가 나온 측정이 3개보다 적어서 최적 각도를 추정하지 못했어요.");
-  if (a.best && a.second) {
-    if (a.verifyError == null) {
-      info("정확도 검증 기록(각도기로 잰 값)이 없어서, 각도 사이의 차이가 측정 오차보다 큰지 판단하지 못했어요. '정확도 검증'을 먼저 해 두면 다음 측정부터 비교해 줘요.");
-    } else if (a.withinError) {
-      warn(`1등(${a.best.standAngle}°)과 2등(${a.second.standAngle}°)의 평균 목 각도 차이는 ${a.gap}°인데, 검증에서 구한 평균 오차는 ${a.verifyError}°예요. 차이가 측정 오차 안이라 어느 쪽이 낫다고 하기 어렵습니다.`);
-    } else {
-      info(`1등(${a.best.standAngle}°)과 2등(${a.second.standAngle}°)의 평균 목 각도 차이는 ${a.gap}°로, 검증에서 구한 평균 오차(${a.verifyError}°)보다 커요.`);
-    }
+  if (a.verdict === "unclear") {
+    warn(a.gap === 0
+      ? "차이가 뚜렷하지 않음: 1등과 2등의 평균 목 각도가 같아요."
+      : `차이가 뚜렷하지 않음: 1등과 2등의 차이 ${a.gap}°가 앱의 평균 오차 ${a.verifyError}°보다 작아요. 어느 쪽이 더 낫다고 말하기 어려워요.`);
   }
-  if (a.comfortWarning) {
-    warn(`목 각도로는 ${a.best.standAngle}°를 추천했지만, 편안함 점수는 ${a.best.comfort}점으로 ${a.comfortWarning.standAngle}°(${a.comfortWarning.comfort}점)보다 2점 이상 낮아요. 편안함도 함께 생각해 보세요.`);
+  if (a.verdict === "clear") info(`1등과 2등의 차이는 ${a.gap}°이고 앱의 평균 오차는 ${a.verifyError}°예요. 차이가 오차보다 작지 않아요.`);
+  if (a.verdict === "unknown") {
+    info("차이가 뚜렷한지 아직 판단할 수 없어요. '정확도 검증'에서 각도기 값을 넣으면 이 결과에도 자동으로 반영돼요.");
+  }
+  if (a.discomfortWarning) {
+    warn(`독서대 ${a.best.standAngle}°는 목을 가장 덜 숙였지만 불편함이 ${a.best.discomfort}점으로, ${a.discomfortWarning.standAngle}°(${a.discomfortWarning.discomfort}점)보다 2점 이상 높아요. 함께 생각해 보세요.`);
   }
   if (a.lowTrust.length) {
-    warn(`${a.lowTrust.map((x) => `${x}°`).join(", ")} 측정은 유효 데이터 비율이 ${LOW_TRUST_PCT}%보다 낮아 '신뢰 낮음'이에요. 다시 측정하는 것을 권해요.`);
+    warn(`다시 측정 권장: ${a.lowTrust.map((x) => `${x}°`).join(", ")} 측정은 유효 데이터가 ${LOW_TRUST_PCT}%보다 적어요.`);
   }
+  if (a.fit.status === "ok") info(`참고: 점들에 2차 곡선을 맞추면 가장 낮은 곳은 독서대 ${a.fit.x}° 근처예요. 직접 잰 값이 아니라 추정이에요.`);
   if (!saved) warn("이 브라우저에 결과를 저장하지 못했어요. 지금 CSV를 내려받아 주세요.");
   $("r-messages").replaceChildren(...msgs);
 
@@ -1350,13 +1400,13 @@ function showStandResult(run, saved = true) {
       const first = el("td", { text: r.standAngle });
       if (a.best && r.standAngle === a.best.standAngle) first.append(el("span", { class: "tag best", text: "추천" }));
       const validCell = el("td", { text: r.validPct });
-      if (r.validPct < LOW_TRUST_PCT) validCell.append(el("span", { class: "tag", text: "신뢰 낮음" }));
+      if (r.validPct < LOW_TRUST_PCT) validCell.append(el("span", { class: "tag", text: "다시 측정 권장" }));
       return el("tr", {}, [
         first,
         el("td", { text: r.order }),
         el("td", { text: r.meanAngle ?? "–" }),
         el("td", { text: r.overPct ?? "–" }),
-        el("td", { text: r.comfort ?? "–" }),
+        el("td", { text: discomfortOf(r) ?? "–" }),
         validCell,
       ]);
     }),
@@ -1366,8 +1416,11 @@ function showStandResult(run, saved = true) {
   drawStandChart(run);
 }
 
+function downloadStand(run) {
+  download(`${filePrefix(run)}_각도추천_${fileSafe(run.code)}_${stampForFile(run.date)}.csv`, standCsv(run, analysisOf(run)));
+}
 $("r-csv").addEventListener("click", () => {
-  if (shownStand) download(`${filePrefix(shownStand)}_독서대추천_${fileSafe(shownStand.code)}_${stampForFile(shownStand.date)}.csv`, standCsv(shownStand));
+  if (shownStand) downloadStand(shownStand);
 });
 
 // ---------------- 그래프 (SVG) ----------------
@@ -1378,6 +1431,24 @@ function svg(tag, attrs = {}, text) {
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
   if (text != null) node.textContent = text;
   return node;
+}
+
+/** 그래프의 표시를 누르거나 가리키면 설명을 띄운다 */
+function addTip(hit, text, card, tip) {
+  hit.setAttribute("aria-label", text);
+  const showTip = () => {
+    const c = card.getBoundingClientRect();
+    const h = hit.getBoundingClientRect();
+    tip.textContent = text;
+    tip.hidden = false;
+    const half = tip.offsetWidth / 2;
+    const x = Math.min(Math.max(h.left + h.width / 2 - c.left, half + 4), c.width - half - 4);
+    tip.style.left = `${x}px`;
+    tip.style.top = `${h.top - c.top + 8}px`;
+  };
+  const hide = () => { tip.hidden = true; };
+  for (const type of ["pointerenter", "focus", "click"]) hit.addEventListener(type, showTip);
+  for (const type of ["pointerleave", "blur"]) hit.addEventListener(type, hide);
 }
 
 /** 눈금 간격을 1, 2, 5, 10 … 중에서 보기 좋게 고른다 */
@@ -1392,7 +1463,7 @@ function drawStandChart(run) {
   const box = $("r-chart");
   const tip = $("r-tooltip");
   tip.hidden = true;
-  const a = run.analysis;
+  const a = analysisOf(run);
   const pts = run.results.filter((r) => r.meanAngle != null).sort((p, q) => p.standAngle - q.standAngle);
   if (!pts.length) {
     box.replaceChildren(el("p", { class: "hint", text: "그릴 데이터가 없어요." }));
@@ -1406,8 +1477,8 @@ function drawStandChart(run) {
   const coef = a.fit.coef;
 
   // 곡선은 측정한 범위 안에서만 그린다 (범위 밖은 믿을 수 없으므로)
-  const curve = [];
-  if (coef && maxX > minX) {
+  const curve = []; // 가장 낮은 곳을 추정할 수 있을 때만 그린다
+  if (a.fit.status === "ok") {
     for (let i = 0; i <= 60; i++) {
       const x = minX + ((maxX - minX) * i) / 60;
       curve.push({ x, y: evalQuadratic(coef, x) });
@@ -1470,24 +1541,9 @@ function drawStandChart(run) {
       root.append(svg("text", { x: cx + (side ? 12 : -12), y: cy - 9, "text-anchor": side ? "start" : "end", class: "title-text" }, "추천"));
     }
     // 손가락으로 누르기 쉽게 점보다 큰 투명한 원을 겹쳐 둔다
-    const hit = svg("circle", { class: "hit", cx, cy, r: 20, tabindex: "0" });
-    const text = `독서대 ${p.standAngle}° · 평균 목 각도 ${p.meanAngle}° · 편안함 ${p.comfort ?? "–"}점 · 유효 ${p.validPct}%${low ? " (신뢰 낮음)" : ""}`;
-    hit.append(svg("title", {}, text));
-    const showTip = () => {
-      const c = card.getBoundingClientRect();
-      const h = hit.getBoundingClientRect();
-      tip.textContent = text;
-      tip.hidden = false;
-      const half = tip.offsetWidth / 2;
-      const x = Math.min(Math.max(h.left + h.width / 2 - c.left, half + 4), c.width - half - 4);
-      tip.style.left = `${x}px`;
-      tip.style.top = `${h.top - c.top + 8}px`;
-    };
-    hit.addEventListener("pointerenter", showTip);
-    hit.addEventListener("focus", showTip);
-    hit.addEventListener("click", showTip);
-    hit.addEventListener("pointerleave", () => { tip.hidden = true; });
-    hit.addEventListener("blur", () => { tip.hidden = true; });
+    const hit = svg("circle", { class: "hit", cx, cy, r: 20, tabindex: "0", role: "img" });
+    const text = `독서대 ${p.standAngle}° · 평균 목 각도 ${p.meanAngle}° · 불편함 ${discomfortOf(p) ?? "–"}점 · 유효 ${p.validPct}%${low ? " (다시 측정 권장)" : ""}`;
+    addTip(hit, text, card, tip);
     root.append(hit);
   }
 
@@ -1499,32 +1555,135 @@ function drawStandChart(run) {
     legend.append(el("span", {}, [icon, text]));
   };
   item(svg("circle", { class: "pt", cx: 11, cy: 6, r: 4.5 }), "측정한 평균 목 각도");
-  if (pts.some((p) => p.validPct < LOW_TRUST_PCT)) item(svg("circle", { class: "pt low", cx: 11, cy: 6, r: 4.5 }), "신뢰 낮음");
-  if (curve.length) item(svg("path", { class: "curve", d: "M1,6 L21,6" }), "2차 곡선");
+  if (pts.some((p) => p.validPct < LOW_TRUST_PCT)) item(svg("circle", { class: "pt low", cx: 11, cy: 6, r: 4.5 }), "유효 데이터 부족");
+  if (curve.length) item(svg("path", { class: "curve", d: "M1,6 L21,6" }), "2차 곡선(참고)");
   if (a.fit.status === "ok") item(svg("path", { class: "opt", d: "M11,1 L16,6 L11,11 L6,6 Z" }), "추정 최적 각도");
 
   box.replaceChildren(root, legend);
 }
 
-// ---------------- 지난 기록 ----------------
+// ---------------- 두 조건 비교 ----------------
+
+/** "+3.2" / "−1.5" 처럼 부호를 붙인다 */
+const signed = (v) => (v == null ? "–" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v)}`);
+
+function openCompare() {
+  show("compare");
+  renderCompare();
+}
+for (const radio of document.querySelectorAll('input[name="k-by"], input[name="k-metric"]')) radio.addEventListener("change", renderCompare);
+
+function renderCompare() {
+  const by = checkedValue("k-by");
+  const metric = checkedValue("k-metric");
+  const how = COMPARISONS[by];
+  const what = METRICS[metric];
+  const result = compareConditions(getSessions(), by, metric);
+  const { rows, mean } = result;
+
+  // 한 문장 요약
+  const lines = [];
+  if (mean) {
+    const change = mean.diff === 0 ? "평균으로 더 크지도 작지도 않았어요" : `평균 ${Math.abs(mean.diff)}${what.unit} ${mean.diff < 0 ? "작았어요" : "컸어요"}`;
+    lines.push(el("p", { class: "status", text: `'${how.b}' 쪽이 '${how.a}' 쪽보다 ${change}. (참여자 ${rows.length}명 중 줄어든 사람 ${result.lower}명, 늘어난 사람 ${result.higher}명)` }));
+    if (rows.length < 5) lines.push(el("p", { class: "hint", text: "참여자가 적으면 우연히 생긴 차이일 수 있어요. 보고서에 참여자 수를 함께 적어 주세요." }));
+  } else {
+    lines.push(el("p", { class: "info", text: `아직 비교할 수 있는 짝이 없어요. 같은 참여자가 두 조건(${how.a}, ${how.b})을 모두 재야 해요.` }));
+  }
+  const mixed = rows.filter((x) => x.mixedThreshold).map((x) => x.code);
+  if (mixed.length) lines.push(el("p", { class: "warn", text: `${mixed.join(", ")}: 바른 자세를 다시 재서 측정마다 숙임 기준이 달라요. 이 값은 공정하게 비교할 수 없어요.` }));
+  for (const x of result.missing) lines.push(el("p", { class: "hint", text: `${x.code}: 비교에서 빠짐 — ${x.reason}` }));
+  if (result.excluded) lines.push(el("p", { class: "hint", text: `유효 데이터가 ${RETRY_PCT}% 미만이거나 계획한 시간의 절반도 못 잰 측정 ${result.excluded}개는 뺐어요.` }));
+  $("k-notes").replaceChildren(...lines);
+
+  // 표
+  $("k-head").replaceChildren(...["참여자", how.a, how.b, "차이"].map((text) => el("th", { text })));
+  const line = (name, x, cls = "") => el("tr", { class: cls }, [name, x.a, x.b, signed(x.diff)].map((text) => el("td", { text })));
+  $("k-body").replaceChildren(
+    ...rows.map((x) => line(x.code, x)),
+    ...(mean ? [line("전체 평균", mean, "total")] : []),
+  );
+  $("k-table").hidden = !rows.length;
+  $("k-unit").textContent = `단위: ${what.unit}. 차이 = ${how.b} − ${how.a}. 모두 작을수록 좋은 값이에요.`;
+  $("k-unit").hidden = !rows.length;
+  $("k-card").hidden = !rows.length;
+  $("k-title").textContent = `${what.name} (${what.unit})`;
+  if (rows.length) drawCompareChart(result, how, what);
+}
+
+/** 참여자마다 두 조건의 값을 점으로 찍고 선으로 잇는다. 맨 아래 줄은 전체 평균 */
+function drawCompareChart({ rows, mean }, how, what) {
+  const box = $("k-chart");
+  const tip = $("k-tooltip");
+  tip.hidden = true;
+  const card = box.closest(".chart-card");
+  const list = [...rows.map((x) => ({ ...x, name: x.code })), { ...mean, name: "전체 평균", total: true }];
+  const W = 360, L = 78, R = 30, T = 10, ROW = 38, B = 26;
+  const H = T + list.length * ROW + B;
+  const top = Math.max(...list.flatMap((x) => [x.a, x.b]), 1);
+  const step = niceStep(top);
+  const hi = Math.ceil(top / step) * step;
+  const sx = (v) => L + (v / hi) * (W - L - R);
+
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": `${what.name}: 참여자별 비교 (${how.a}, ${how.b}). 같은 값이 아래 표에 있습니다.` });
+  for (let v = 0; v <= hi + 1e-9; v += step) {
+    root.append(svg("line", { class: "grid", x1: sx(v), x2: sx(v), y1: T, y2: H - B }));
+    root.append(svg("text", { x: sx(v), y: H - B + 16, "text-anchor": "middle" }, `${round1(v)}`));
+  }
+  list.forEach((x, i) => {
+    const y = T + ROW * (i + 0.5);
+    if (x.total) root.append(svg("line", { class: "total-line", x1: 0, x2: W, y1: T + ROW * i, y2: T + ROW * i }));
+    const name = x.name.length > 7 ? `${x.name.slice(0, 6)}…` : x.name;
+    root.append(svg("text", { x: L - 14, y: y + 4, "text-anchor": "end", class: x.total ? "title-text" : "" }, name));
+    root.append(svg("line", { class: "link", x1: sx(x.a), x2: sx(x.b), y1: y, y2: y }));
+    // 두 값이 거의 같으면 점이 겹쳐 하나가 가려지므로 위아래로 살짝 벌린다
+    const gap = Math.abs(sx(x.a) - sx(x.b)) < 12 ? 6 : 0;
+    root.append(svg("circle", { class: "pt first", cx: sx(x.a), cy: y - gap, r: 6 }));
+    root.append(svg("circle", { class: "pt second", cx: sx(x.b), cy: y + gap, r: 6 }));
+    if (x.total) { // 숫자는 평균 줄에만 적고, 나머지는 눌러서 보거나 표에서 본다
+      const right = x.b >= x.a;
+      root.append(svg("text", { x: sx(x.a) + (right ? -10 : 10), y: y + 4, "text-anchor": right ? "end" : "start", class: "title-text" }, `${x.a}`));
+      root.append(svg("text", { x: sx(x.b) + (right ? 10 : -10), y: y + 4, "text-anchor": right ? "start" : "end", class: "title-text" }, `${x.b}`));
+    }
+    const hit = svg("rect", { class: "hit", x: 0, y: y - ROW / 2, width: W, height: ROW, tabindex: "0", role: "img" });
+    addTip(hit, `${x.name} · ${how.a} ${x.a}${what.unit} → ${how.b} ${x.b}${what.unit} (${signed(x.diff)})`, card, tip);
+    root.append(hit);
+  });
+
+  const legend = el("div", { class: "legend" });
+  for (const [cls, text] of [["first", how.a], ["second", how.b]]) {
+    const icon = svg("svg", { viewBox: "0 0 22 12", "aria-hidden": "true" });
+    icon.append(svg("circle", { class: `pt ${cls}`, cx: 11, cy: 6, r: 4.5 }));
+    legend.append(el("span", {}, [icon, text]));
+  }
+  box.replaceChildren(legend, root);
+}
+
+$("k-csv").addEventListener("click", () => {
+  const by = checkedValue("k-by");
+  download(`${filePrefix(testMark())}_비교_${by === "alert" ? "알림" : "독서대"}_${stampForFile(localStamp())}.csv`, comparisonCsv(getSessions(), by, testMode));
+});
+
+// ---------------- 기록 보기 ----------------
 
 const testTag = (x) => (x.test ? el("span", { class: "tag", text: "테스트" }) : null);
 
 function openHistory() {
   show("history");
+  $("h-example").hidden = !testMode;
   const sessions = getSessions();
   $("h-sessions").replaceChildren(
     ...sessions.map((s) => {
-      const isExp = s.kind === "exp";
+      const isExp = s.stats != null; // 새 방식의 기록 (실험 측정, 각도 추천)
       const tag = (on, text) => (on ? el("span", { class: "tag", text }) : null);
       const title = isExp
-        ? `${s.code} · ${bookLabel(s)} · ${alertLabel(s)} · ${s.round}번째`
+        ? `${s.code} · ${bookLabel(s)} · ${s.kind === "stand" ? "각도 추천" : alertLabel(s)} · ${s.round}번째`
         : `${s.code} · ${s.condition} · 알림 ${s.mode}`;
       const m = s.summary;
       const detail = isExp ? ` · 넘은 시간 ${pct(m.overPct)} · 5초 넘게 ${m.slouchCount}회` : "";
       return el("li", {}, [
         el("div", {}, [
-          title, testTag(s), tag(s.kind === "session", "예전 방식"), tag(s.interrupted, "중간에 끊김"), tag(isExp && m.retry, "다시 측정 권장"),
+          title, testTag(s), tag(!isExp, "예전 방식"), tag(s.interrupted, "중간에 끊김"), tag(isExp && m.retry, "다시 측정 권장"),
         ]),
         el("div", {
           class: "meta",
@@ -1560,13 +1719,13 @@ function openHistory() {
         ]),
         el("div", {
           class: "meta",
-          text: `${r.date} · 추천 ${deg(r.analysis.best?.standAngle ?? null)} · 추정 최적 ${r.analysis.fit.x == null ? "없음" : `${r.analysis.fit.x}°`}`,
+          text: `${r.date} · 추천 독서대 ${deg(analysisOf(r).best?.standAngle ?? null)}`,
         }),
         el("div", { class: "row" }, [
           el("button", { class: "btn small", type: "button", text: "결과 보기", onclick: () => showStandResult(r) }),
           el("button", {
             class: "btn small", type: "button", text: "CSV",
-            onclick: () => download(`${filePrefix(r)}_독서대추천_${fileSafe(r.code)}_${stampForFile(r.date)}.csv`, standCsv(r)),
+            onclick: () => downloadStand(r),
           }),
           el("button", {
             class: "btn small danger", type: "button", text: "지우기",
@@ -1583,16 +1742,25 @@ function openHistory() {
   if (!stands.length) $("h-stands").append(el("li", { class: "empty", text: "아직 추천 결과가 없어요." }));
 }
 
-$("h-summary-csv").addEventListener("click", () => {
-  const sessions = getSessions().filter((s) => s.kind === "exp");
-  if (!sessions.length) return window.alert("아직 실험 측정 기록이 없어요.");
-  download(`${filePrefix(testMark())}_실험요약_${stampForFile(localStamp())}.csv`, experimentSummaryCsv([...sessions].reverse()));
+/** 새 방식의 모든 측정을 오래된 것부터 한 파일로 내려받는다 */
+function downloadAll(name, makeCsv) {
+  const sessions = newSessions().reverse();
+  if (!sessions.length) return window.alert("아직 측정한 기록이 없어요.");
+  download(`${filePrefix(testMark())}_${name}_${stampForFile(localStamp())}.csv`, makeCsv(sessions));
+}
+$("h-summary-csv").addEventListener("click", () => downloadAll("전체요약", experimentSummaryCsv));
+$("h-seconds-csv").addEventListener("click", () => downloadAll("전체1초기록", allSecondsCsv));
+$("h-example").addEventListener("click", () => {
+  if (!testMode) return;
+  for (const s of exampleSessions()) saveSession(s);
+  openHistory();
 });
 $("h-clear").addEventListener("click", () => {
   if (!window.confirm("실험 측정, 참여자별 바른 자세, 각도 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
   saveList("sessions", []);
   saveList("stands", []);
   store.save(keyOf("people"), {});
+  store.save(keyOf("standRun"), null);
   openHistory();
 });
 
@@ -1608,7 +1776,7 @@ $("opt-test").addEventListener("change", () => {
 
 const recovered = recoverDrafts();
 if (recovered.length) {
-  const list = recovered.map((s) => `${s.code} · ${bookLabel(s)} · ${alertLabel(s)} (${mmss(s.summary.totalSec)}까지${s.test ? ", 테스트" : ""})`);
+  const list = recovered.map((s) => `${s.code} · ${bookLabel(s)} · ${s.kind === "stand" ? "각도 추천" : alertLabel(s)} (${mmss(s.summary.totalSec)}까지${s.test ? ", 테스트" : ""})`);
   $("recovered").textContent = `지난번에 측정 도중 앱이 닫혔어요. 그때까지의 기록을 '기록 보기'에 저장해 두었어요: ${list.join(", ")}`;
   $("recovered").hidden = false;
 }

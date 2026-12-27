@@ -149,6 +149,7 @@ function fields(s) {
   const m = s.summary;
   return [
     ["데이터 종류", kindLabel(s)],
+    ["측정 종류", s.kind === "stand" ? "각도 추천" : "실험 측정"],
     ["참여자 코드", s.code],
     ["책 놓는 방법", s.standAngle == null ? "평평" : "독서대"],
     ["독서대 각도(도)", s.standAngle],
@@ -194,4 +195,20 @@ export function experimentCsv(s) {
 export function experimentSummaryCsv(sessions) {
   if (!sessions.length) return toCsv([]);
   return toCsv([fields(sessions[0]).map(([name]) => name), ...sessions.map((s) => fields(s).map(([, value]) => value))]);
+}
+
+/** 모든 측정의 1초별 기록을 한 표로 이어 붙인다 (엑셀 피벗 표나 그래프용) */
+export function allSecondsCsv(sessions) {
+  const rows = [[
+    "데이터 종류", "측정 종류", "참여자 코드", "책 놓는 방법", "알림", "몇 번째 측정", "시작 시각", "숙임 기준(도)",
+    "경과 시간(초)", "목 각도(도)", "측정 가능(1/0)", "기준 초과(1/0)", "알림(1/0)", "카메라 기울기(도)",
+  ]];
+  for (const s of sessions) {
+    const info = [
+      kindLabel(s), s.kind === "stand" ? "각도 추천" : "실험 측정", s.code, bookLabel(s), s.alertOn ? "있음" : "없음",
+      s.round, s.startedAt, s.threshold,
+    ];
+    for (const r of s.records) rows.push([...info, ...r]);
+  }
+  return toCsv(rows);
 }

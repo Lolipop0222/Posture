@@ -1,5 +1,6 @@
 // ============================================================
-// stats.js — 요약 통계, 독서대 추천 판단, CSV 만들기 (비교 실험의 계산은 experiment.js)
+// stats.js — 평균 오차, 독서대 각도 추천 판단, CSV 만들기
+// (실험 측정의 계산은 experiment.js, 두 조건 비교는 compare.js)
 // (카메라·화면과 상관없는 순수 계산만 모아 둔 파일. 테스트하기 쉽다)
 // ============================================================
 
@@ -13,50 +14,6 @@ export function round1(v) {
   return v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10;
 }
 
-/**
- * 1초별 기록으로 세션 요약을 만든다.
- * @param {Array<{t:number, angle:number|null, valid:boolean, alert:boolean, tilt?:number|null}>} records
- * @param {number} threshold  기준 각도(도)
- * @param {number} alertCount 알림이 뜬 횟수
- * @param {number|null} baseline 기준 자세(똑바로 앉은 자세)의 목 각도. 안 쟀으면 null
- */
-export function summarize(records, threshold, alertCount = 0, baseline = null) {
-  const totalSec = records.length;
-  const valid = records.filter((r) => r.valid && r.angle != null);
-  const validSec = valid.length;
-
-  // 평균 목 각도 = 측정 가능했던 초들의 각도 평균
-  const meanAngle = validSec ? valid.reduce((s, r) => s + r.angle, 0) / validSec : null;
-
-  // 기준 각도 이상 비율 = (기준 이상이었던 초) ÷ (측정 가능했던 초) × 100
-  // 측정 불가였던 초는 어떤 자세였는지 모르므로 분모에서도 뺀다.
-  const overSec = valid.filter((r) => r.angle >= threshold).length;
-  const overPct = validSec ? (overSec / validSec) * 100 : null;
-
-  // 유효 데이터 비율 = (측정 가능했던 초) ÷ (전체 초) × 100
-  const validPct = totalSec ? (validSec / totalSec) * 100 : 0;
-
-  // 기준 자세 대비 = 평균 목 각도 − 기준 자세 각도 ("똑바로 앉았을 때보다 평균 몇 도 더 숙였나")
-  // 사람마다 다른 몸 구조나 카메라 위치 때문에 생기는 고정된 차이를 빼 준다.
-  const meanDelta = meanAngle != null && baseline != null ? meanAngle - baseline : null;
-
-  // 카메라 기울기 평균 (센서가 있을 때만)
-  const tilts = records.map((r) => r.tilt).filter((v) => v != null && Number.isFinite(v));
-  const meanTilt = tilts.length ? tilts.reduce((s, v) => s + v, 0) / tilts.length : null;
-
-  return {
-    totalSec,
-    validSec,
-    validPct: round1(validPct),
-    meanAngle: round1(meanAngle),
-    overPct: round1(overPct),
-    alertCount,
-    baseline: round1(baseline),
-    meanDelta: round1(meanDelta),
-    meanTilt: round1(meanTilt),
-  };
-}
-
 /** 검증 기록에서 평균 오차(절댓값 평균)를 구한다. 각도기 값을 넣은 기록이 없으면 null */
 export function meanAbsError(verifyEntries) {
   const done = verifyEntries.filter((e) => e.manual != null && Number.isFinite(e.manual));
@@ -64,10 +21,15 @@ export function meanAbsError(verifyEntries) {
   return done.reduce((s, e) => s + Math.abs(e.appAngle - e.manual), 0) / done.length;
 }
 
+/** 불편함 점수(1 편함 ~ 5 매우 불편). 예전 기록은 거꾸로 된 "편안함" 점수라서 뒤집는다 */
+export const discomfortOf = (r) => r.discomfort ?? (r.comfort != null ? 6 - r.comfort : null);
+
 /**
  * 독서대 각도별 결과를 보고 추천을 정한다.
+ *   추천 = 평균 목 각도가 가장 작은 각도
+ *   1등과 2등의 차이가 앱의 평균 오차보다 작으면 "차이가 뚜렷하지 않음"
  * @param {Array<{standAngle:number, order:number, meanAngle:number|null, overPct:number|null,
- *                validPct:number, comfort:number|null}>} results
+ *                validPct:number, discomfort:number|null}>} results
  * @param {number|null} verifyError 정확도 검증에서 구한 평균 오차(도). 검증 기록이 없으면 null
  */
 export function analyzeStand(results, verifyError) {
@@ -77,32 +39,34 @@ export function analyzeStand(results, verifyError) {
   const best = ranked[0] ?? null;
   const second = ranked[1] ?? null;
 
-  // 2차 곡선으로 추정한 최적 각도
+  // 1등과 2등의 차이를 평균 오차와 비교한다 (화면에 보이는 값과 같게 소수 첫째 자리에서)
+  const gap = best && second ? round1(second.meanAngle - best.meanAngle) : null;
+  const error = round1(verifyError);
+  const verdict = gap == null ? "none"
+    : gap === 0 ? "unclear"              // 똑같으면 오차를 몰라도 차이가 없다
+      : error == null ? "unknown"        // 정확도 검증을 아직 안 했다
+        : gap < error ? "unclear" : "clear";
+
+  // 참고: 2차 곡선으로 추정한 최적 각도
   const fit = estimateBestAngle(usable.map((r) => ({ x: r.standAngle, y: r.meanAngle })));
 
-  // 1등과 2등의 차이가 측정 오차보다 작은가?
-  const gap = best && second ? second.meanAngle - best.meanAngle : null;
-  const withinError = gap != null && verifyError != null && gap < verifyError;
-
-  // 추천한 각도의 편안함 점수가 다른 각도보다 2점 이상 낮은가?
-  let comfortWarning = null;
-  if (best && best.comfort != null) {
-    const comfier = usable
-      .filter((r) => r !== best && r.comfort != null && r.comfort - best.comfort >= 2)
-      .sort((p, q) => q.comfort - p.comfort)[0];
-    if (comfier) comfortWarning = { standAngle: comfier.standAngle, comfort: comfier.comfort };
+  // 추천한 각도가 다른 각도보다 2점 이상 더 불편했는가?
+  let discomfortWarning = null;
+  if (best && discomfortOf(best) != null) {
+    const easier = usable
+      .filter((r) => r !== best && discomfortOf(r) != null && discomfortOf(best) - discomfortOf(r) >= 2)
+      .sort((p, q) => discomfortOf(p) - discomfortOf(q))[0];
+    if (easier) discomfortWarning = { standAngle: easier.standAngle, discomfort: discomfortOf(easier) };
   }
 
-  const lowTrust = results.filter((r) => r.validPct < LOW_TRUST_PCT).map((r) => r.standAngle);
-
   return {
-    best: best ? { standAngle: best.standAngle, meanAngle: best.meanAngle, comfort: best.comfort } : null,
+    best: best ? { standAngle: best.standAngle, meanAngle: best.meanAngle, discomfort: discomfortOf(best) } : null,
     second: second ? { standAngle: second.standAngle, meanAngle: second.meanAngle } : null,
-    gap: round1(gap),
-    verifyError: round1(verifyError),
-    withinError,
-    comfortWarning,
-    lowTrust,
+    gap,
+    verifyError: error,
+    verdict,
+    discomfortWarning,
+    lowTrust: results.filter((r) => r.validPct < LOW_TRUST_PCT).map((r) => r.standAngle),
     fit: {
       status: fit.status,
       x: fit.status === "ok" ? round1(fit.x) : null,
@@ -199,21 +163,26 @@ export function verifyCsv(entries) {
   return toCsv(rows);
 }
 
-/** 독서대 추천 결과 */
-export function standCsv(run) {
-  const best = run.analysis.fit.x;
+const VERDICT = {
+  clear: "평균 오차보다 작지 않음",
+  unclear: "차이가 뚜렷하지 않음",
+  unknown: "판단 못 함(정확도 검증 기록 없음)",
+  none: "비교할 각도 없음",
+};
+
+/** 각도 추천 결과: 독서대 각도마다 한 줄 */
+export function standCsv(run, analysis) {
   const rows = [[
-    "학생 코드", "독서대 각도(도)", "측정 순서", "평균 목 각도(도)", "기준 각도 이상 비율(%)",
-    "편안함 점수(1~5)", "유효 데이터 비율(%)", "추정 최적 각도(도)",
-    "기준 자세 각도(도)", "평균 기준 대비(도)", "데이터 종류",
+    "데이터 종류", "참여자 코드", "독서대 각도(도)", "측정 순서", "평균 목 각도(도)", "기준을 넘은 시간 비율(%)",
+    "불편함(1~5)", "유효 데이터 비율(%)", "측정한 각도 중 추천", "1등과 2등의 차이(도)", "앱의 평균 오차(도)", "차이 판단",
+    "추정 최적 각도(도·참고)",
   ]];
-  const baseline = run.baseline ?? null;
-  const sorted = [...run.results].sort((p, q) => p.standAngle - q.standAngle);
-  for (const r of sorted) {
+  for (const r of [...run.results].sort((p, q) => p.standAngle - q.standAngle)) {
     rows.push([
-      run.code, r.standAngle, r.order, r.meanAngle, r.overPct, r.comfort, r.validPct,
-      best == null ? "추정 안 함" : best,
-      baseline ?? "안 잼", deltaOf(r.meanAngle, baseline), kindLabel(run),
+      kindLabel(run), run.code, r.standAngle, r.order, r.meanAngle, r.overPct,
+      discomfortOf(r), r.validPct, r.standAngle === analysis.best?.standAngle ? "추천" : "",
+      analysis.gap, analysis.verifyError, VERDICT[analysis.verdict],
+      analysis.fit.x ?? "추정 안 함",
     ]);
   }
   return toCsv(rows);
