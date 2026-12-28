@@ -133,8 +133,14 @@ function sideVisible(landmarks, side) {
  * 큰 쪽을 고른 뒤, 그 쪽을 끝까지 유지한다.
  */
 export const SIDE_VOTE_FRAMES = 10;
+/** 재는 쪽을 정할 때 보는 두 점의 번호 (목 각도: 귀, 어깨) */
+export const NECK_POINTS = {
+  left: [LM.LEFT_EAR, LM.LEFT_SHOULDER],
+  right: [LM.RIGHT_EAR, LM.RIGHT_SHOULDER],
+};
 export class SideLock {
-  constructor() {
+  constructor(points = NECK_POINTS) {
+    this.points = points;
     this.reset();
   }
   /** 처음부터 다시 정한다 (카메라를 새로 열 때) */
@@ -146,11 +152,12 @@ export class SideLock {
   /** 프레임을 하나 보고 재는 쪽을 돌려준다. 고정된 뒤에는 무엇을 보든 바뀌지 않는다 */
   update(landmarks) {
     if (this.locked || !landmarks || landmarks.length < 13) return this.side;
-    // 귀·어깨가 한쪽도 제대로 안 보이는 프레임은 세지 않는다
-    if (!sideVisible(landmarks, "left") && !sideVisible(landmarks, "right")) return this.side;
     const vis = (i) => landmarks[i]?.visibility ?? 0;
-    this.votes.left += vis(LM.LEFT_EAR) + vis(LM.LEFT_SHOULDER);
-    this.votes.right += vis(LM.RIGHT_EAR) + vis(LM.RIGHT_SHOULDER);
+    const { left, right } = this.points;
+    // 두 점이 한쪽도 제대로 안 보이는 프레임은 세지 않는다
+    if (![left, right].some((pair) => pair.every((i) => vis(i) >= MIN_VISIBILITY))) return this.side;
+    this.votes.left += vis(left[0]) + vis(left[1]);
+    this.votes.right += vis(right[0]) + vis(right[1]);
     this.votes.frames += 1;
     this.side = this.votes.left >= this.votes.right ? "left" : "right";
     if (this.votes.frames >= SIDE_VOTE_FRAMES) this.locked = true;

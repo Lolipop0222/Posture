@@ -37,6 +37,7 @@
         <button class="btn primary" type="button" data-go="verify">정확도 검증<small>각도기로 잰 값과 비교</small></button>
         <button class="btn" type="button" data-go="session-setup">실험 측정<small>알림 없음/있음 · 평평/독서대 비교</small></button>
         <button class="btn" type="button" data-go="stand-setup">각도 추천<small>목을 가장 덜 숙이는 독서대 각도</small></button>
+        <button class="btn" type="button" data-go="head-setup">고개 숙임 측정<small>3분 · 조건 A, B, C, D</small></button>
         <button class="btn" type="button" data-go="history">기록 보기<small>조건 비교 표·그래프, CSV</small></button>
       </div>
 
@@ -118,6 +119,64 @@
       </form>
     </section>
 
+    <!-- ================= 고개 숙임: 설정 ================= -->
+    <section data-screen="head-setup" hidden>
+      <h2>고개 숙임 측정</h2>
+      <p class="hint">귀→눈 선이 정면을 볼 때보다 얼마나 더 아래로 숙었는지 재요. 알림은 없고, 1·2·3분 시점의 값을 봐요.</p>
+      <form id="form-head" class="card form">
+        <label>참여자 코드 <input id="g-code" type="text" maxlength="12" placeholder="예: P1" required autocomplete="off" autocapitalize="characters"></label>
+        <fieldset>
+          <legend>조건</legend>
+          <div class="seg" role="radiogroup" aria-label="조건">
+            <label><input type="radio" name="g-cond" value="A" checked> <span>A</span></label>
+            <label><input type="radio" name="g-cond" value="B"> <span>B</span></label>
+            <label><input type="radio" name="g-cond" value="C"> <span>C</span></label>
+            <label><input type="radio" name="g-cond" value="D"> <span>D</span></label>
+          </div>
+        </fieldset>
+        <p class="hint" id="g-person"></p>
+        <label class="check" id="g-redo-box" hidden><input id="g-redo" type="checkbox"> 정면 기준 다시 재기</label>
+        <p id="g-redo-warn" class="warn" hidden></p>
+        <p class="hint">측정 시간은 3분이에요. 3분 시점의 뒤 5초까지 평균하려고 실제로는 <b>3분 5초</b> 동안 재요.</p>
+        <button class="btn primary" type="submit">다음: 카메라 맞추기</button>
+      </form>
+    </section>
+
+    <!-- ================= 고개 숙임: 편안함 점수 ================= -->
+    <section data-screen="head-score" hidden>
+      <h2>측정이 끝났어요</h2>
+      <p id="e-title" class="hint"></p>
+      <p class="instruction">지금 자세가 얼마나 편안했나요?</p>
+      <div id="e-scores" class="scores" role="radiogroup" aria-label="편안함 점수">
+        <button type="button" data-score="1">1<small>매우 불편</small></button>
+        <button type="button" data-score="2">2</button>
+        <button type="button" data-score="3">3<small>보통</small></button>
+        <button type="button" data-score="4">4</button>
+        <button type="button" data-score="5">5<small>매우 편함</small></button>
+      </div>
+      <button id="e-next" class="btn primary" type="button" disabled>결과 보기</button>
+    </section>
+
+    <!-- ================= 고개 숙임: 결과 ================= -->
+    <section data-screen="head-result" hidden>
+      <h2>고개 숙임 결과</h2>
+      <p id="q-title" class="hint"></p>
+      <div id="q-tiles" class="tiles"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>시점</th><th>머리 각도</th><th>고개 숙임 변화량</th></tr></thead>
+          <tbody id="q-body"></tbody>
+        </table>
+      </div>
+      <p class="hint">변화량 = 머리 각도 − 정면 기준. +는 정면을 볼 때보다 더 숙인 것이에요. 각 시점의 값은 앞뒤 5초(10초)의 평균이에요.</p>
+      <p id="q-note" class="warn" hidden></p>
+      <div class="actions">
+        <button id="q-csv" class="btn primary" type="button">CSV 내려받기</button>
+        <button class="btn" type="button" data-go="head-setup">다음 조건 재기</button>
+        <button class="btn" type="button" data-go="home">처음으로</button>
+      </div>
+    </section>
+
     <!-- ================= 자세 잡기 (측정 직전) ================= -->
     <section data-screen="prep" hidden>
       <h2 id="prep-title">카메라 맞추기</h2>
@@ -125,7 +184,7 @@
       <p id="prep-status" class="status" role="status">카메라를 여는 중…</p>
       <p id="prep-tilt" class="status small" role="status"></p>
       <p id="prep-side" class="warn" hidden></p>
-      <p class="hint">귀와 어깨에 점이 찍히면 준비된 거예요. 가운데 하늘색 선이 수직 안내선이에요(문틀·벽 모서리와 나란한지 확인해 보세요). 각도는 일부러 보여 주지 않아요.</p>
+      <p class="hint"><span id="prep-parts">귀와 어깨</span>에 점이 찍히면 준비된 거예요. 가운데 하늘색 선이 수직 안내선이에요(문틀·벽 모서리와 나란한지 확인해 보세요). 각도는 일부러 보여 주지 않아요.</p>
       <div class="actions">
         <button id="prep-start" class="btn primary" type="button" disabled>측정 시작</button>
         <button id="prep-side-flip" class="btn" type="button">재는 쪽 바꾸기</button>
@@ -136,8 +195,8 @@
     <!-- ================= 기준 자세 재기 ================= -->
     <section data-screen="baseline" hidden>
       <div class="measuring">
-        <p class="live">바른 자세 재기</p>
-        <p class="instruction">허리를 펴고 앉아 앞(먼 곳)을 바라봐 주세요</p>
+        <p class="live" id="b-title">바른 자세 재기</p>
+        <p class="instruction" id="b-guide">허리를 펴고 앉아 앞(먼 곳)을 바라봐 주세요</p>
         <p class="time" id="b-remaining">10</p>
         <p class="hint">초 동안 가만히 있어 주세요</p>
         <p id="b-detect" class="status small" role="status"></p>
@@ -343,6 +402,11 @@
       </div>
       <h3>측정 기록</h3>
       <ul id="h-sessions" class="list"></ul>
+      <h3>고개 숙임 측정</h3>
+      <ul id="h-heads" class="list"></ul>
+      <div class="actions">
+        <button id="h-heads-csv" class="btn" type="button" hidden>고개 숙임 전체 요약 CSV<small>측정마다 한 줄</small></button>
+      </div>
       <h3>각도 추천 결과</h3>
       <ul id="h-stands" class="list"></ul>
       <div class="actions">

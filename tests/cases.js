@@ -17,7 +17,10 @@ import {
   SlouchTracker, slouchThreshold, summarizeExperiment, nextRound, experimentCsv, experimentSummaryCsv, allSecondsCsv,
 } from "../js/experiment.js";
 import { compareConditions, comparisonCsv } from "../js/compare.js";
-import { fakeAngle, fakeHidden, fakeLandmarks, exampleSessions, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
+import {
+  headAngleDeg, measureHead, summarizeHead, headCsv, headSummaryCsv, HEAD_POINTS, HEAD_SEC,
+} from "../js/head.js";
+import { fakeHeadAngle, FAKE_HEAD_FRONT, fakeAngle, fakeHidden, fakeLandmarks, exampleSessions, FAKE_WIDTH, FAKE_HEIGHT } from "../js/fake.js";
 
 /** 두 수가 거의 같은지 (컴퓨터 계산의 아주 작은 오차는 봐준다) */
 function near(actual, expected, tolerance = 1e-6, what = "값") {
@@ -45,6 +48,14 @@ function exp(code, alertOn, meanAngle, extra = {}) {
     summary: { totalSec: 600, validPct: 100, retry: false, meanAngle, overPct: 10, slouchCount: 1 },
     ...extra,
   };
+}
+
+/** 고개 숙임 시험용 1초별 기록. angleAt(t)가 null이면 측정 불가인 초 */
+function headRecords(seconds, base, angleAt) {
+  return Array.from({ length: seconds }, (_, i) => {
+    const angle = angleAt(i + 1);
+    return [i + 1, angle, angle == null ? null : angle - base, angle == null ? 0 : 1, null];
+  });
 }
 
 /** from초부터 to초까지 0.1초마다 같은 각도를 넣는다 → 울린 횟수, 알림이 보인 적이 있는지 */
@@ -592,6 +603,101 @@ export const cases = [
     same(lines[0].split(",").length, lines[1].split(",").length, "열 개수");
     same(lines[1].startsWith("실제 측정,B,30,3,25,60,5,95,,5,2,평균 오차보다 작지 않음,"), true, lines[1]);
     same(lines[2].startsWith("실제 측정,B,45,2,15,20,2,95,추천,5,2,"), true, lines[2]);
+  }],
+
+  // ---------- 고개 숙임 (귀→눈) ----------
+  ["머리 각도: 귀와 눈의 높이가 같으면 0°", () => {
+    near(headAngleDeg({ x: 100, y: 100 }, { x: 150, y: 100 }), 0);
+    near(headAngleDeg({ x: 100, y: 100 }, { x: 50, y: 100 }), 0);
+  }],
+  ["머리 각도: 아래로 숙이면 +, 위로 들면 − (왼쪽을 보든 오른쪽을 보든 같음)", () => {
+    for (const dir of [1, -1]) {
+      near(headAngleDeg({ x: 100, y: 100 }, { x: 100 + dir * 50, y: 150 }), 45, 1e-9, "아래 대각선");
+      near(headAngleDeg({ x: 100, y: 100 }, { x: 100 + dir * 50, y: 50 }), -45, 1e-9, "위 대각선");
+      near(headAngleDeg({ x: 100, y: 100 }, { x: 100 + dir * Math.sqrt(3) * 10, y: 110 }), 30, 1e-9, "30°");
+    }
+    near(headAngleDeg({ x: 100, y: 100 }, { x: 100, y: 150 }), 90, 1e-9, "바로 아래");
+  }],
+  ["머리 각도: 가로·세로 비율이 다른 화면에서도 정확하다 (픽셀로 바꾼 뒤 계산)", () => {
+    for (const [w, h] of [[1280, 720], [720, 1280], [640, 480]]) {
+      for (const want of [-20, 0, 30, 60]) {
+        const r = (want * Math.PI) / 180;
+        const ear = { x: 0.5, y: 0.4, visibility: 0.9 };
+        const eye = { x: 0.5 - (60 * Math.cos(r)) / w, y: 0.4 + (60 * Math.sin(r)) / h, visibility: 0.9 };
+        const m = measureHead(landmarks({ 7: ear, 2: eye }), w, h);
+        near(m.angle, want, 1e-9, `${w}×${h}`);
+      }
+    }
+  }],
+  ["머리 각도: 왼쪽은 귀 7·눈 2, 오른쪽은 귀 8·눈 5를 쓴다", () => {
+    same(HEAD_POINTS, { left: [7, 2], right: [8, 5] });
+    const at = (x, y, visibility) => ({ x, y, visibility });
+    // 왼쪽은 +45°, 오른쪽은 −45°가 나오게 놓는다 (정사각형 화면)
+    const both = (left, right) => landmarks({ 7: at(0.5, 0.5, left), 2: at(0.6, 0.6, left), 8: at(0.5, 0.5, right), 5: at(0.6, 0.4, right) });
+    const l = measureHead(both(0.9, 0.6), 100, 100);
+    const r = measureHead(both(0.6, 0.9), 100, 100);
+    same([l.side, Math.round(l.angle), r.side, Math.round(r.angle)], ["left", 45, "right", -45], "더 잘 보이는 쪽");
+    same(measureHead(both(0.9, 0.6), 100, 100, null, "right").side, "right", "고정한 쪽이 우선");
+    const lock = new SideLock(HEAD_POINTS);
+    for (let i = 0; i < 10; i++) lock.update(both(0.9, 0.6));
+    same([lock.update(both(0.6, 0.9)), lock.locked], ["left", true], "정한 쪽을 유지");
+  }],
+  ["머리 각도: 귀나 눈의 visibility가 0.5보다 작으면 측정 불가, 어깨는 안 보여도 된다", () => {
+    const p = (visibility) => ({ x: 0.5, y: 0.5, visibility });
+    const eye = (visibility) => ({ x: 0.6, y: 0.5, visibility });
+    same(measureHead(landmarks({ 7: p(0.49), 2: eye(0.9) }), 100, 100, null, "left").reason, "귀가 잘 보이지 않아요");
+    same(measureHead(landmarks({ 7: p(0.9), 2: eye(0.49) }), 100, 100, null, "left").reason, "눈이 잘 보이지 않아요");
+    same(measureHead(landmarks({ 7: p(0.5), 2: eye(0.5) }), 100, 100, null, "left").ok, true, "딱 0.5");
+    same(measureHead(null, 100, 100).ok, false, "사람 없음");
+  }],
+  ["머리 각도: 폰이 기울어도 실제 각도가 나온다 (양쪽 방향)", () => {
+    for (const tilt of [-10, 0, 10]) {
+      const u = upFromTilt(tilt);
+      const right = { x: -u.y, y: u.x }; // 사진 안의 진짜 수평 방향
+      const r = (25 * Math.PI) / 180;
+      for (const dir of [1, -1]) {
+        const ear = { x: 300, y: 300 };
+        const eye = {
+          x: ear.x + 50 * (dir * right.x * Math.cos(r) - u.x * Math.sin(r)),
+          y: ear.y + 50 * (dir * right.y * Math.cos(r) - u.y * Math.sin(r)),
+        };
+        near(headAngleDeg(ear, eye, u), 25, 1e-9, `기울기 ${tilt}°, 방향 ${dir}`);
+      }
+    }
+  }],
+  ["고개 숙임: 1·2·3분 값은 앞뒤 5초(10초) 평균 − 기준, 그리고 세 값의 평균", () => {
+    // 창 안의 10초만 10°, 20°, 33°이고 나머지는 99° → 창 밖의 값이 섞이면 바로 드러난다
+    const inside = (t, at) => t >= at - 4 && t <= at + 5;
+    const records = headRecords(HEAD_SEC, -5, (t) => (inside(t, 60) ? 10 : inside(t, 120) ? 20 : inside(t, 180) ? 33 : 99));
+    const s = summarizeHead(records, -5);
+    same(HEAD_SEC, 185, "3분 시점의 뒤 5초까지");
+    same(s.points.map((p) => [p.minute, p.angle, p.delta]), [[1, 10, 15], [2, 20, 25], [3, 33, 38]]);
+    same([s.meanDelta, s.validPct, s.retry], [26, 100, false], "(15+25+38)÷3");
+  }],
+  ["고개 숙임: 못 잰 초는 빼고, 시점의 절반도 못 쟀거나 일찍 끝나면 값을 비운다", () => {
+    const some = summarizeHead(headRecords(185, 0, (t) => (t > 55 && t <= 60 ? null : 12)), 0);
+    same([some.points[0].delta, some.meanDelta], [12, 12], "10초 중 5초 측정 가능");
+    const lost = summarizeHead(headRecords(185, 0, (t) => (t > 55 && t <= 61 ? null : 12)), 0);
+    same([lost.points[0].delta, lost.meanDelta, lost.retry], [null, null, true], "4초만 측정 가능");
+    const early = summarizeHead(headRecords(180, 0, () => 12), 0);
+    same([early.points.map((p) => p.delta), early.meanDelta, early.retry], [[12, 12, null], null, true], "3분에서 멈춤");
+  }],
+  ["CSV: 고개 숙임 파일 (세 시점, 평균, 조건, 편안함)", () => {
+    const records = headRecords(185, -5, () => 10);
+    const s = { code: "P1", condition: "C", startedAt: "t", base: -5, comfort: 4, side: "left", tiltMode: "off", model: "m", resolution: "r", records, summary: summarizeHead(records, -5) };
+    const text = headCsv(s);
+    same(text.charCodeAt(0), 0xfeff, "BOM");
+    for (const want of ["측정 종류,고개 숙임", "조건,C", "정면 기준 머리 각도(도),-5", "1분 고개 숙임 변화량(도),15", "2분 고개 숙임 변화량(도),15", "3분 고개 숙임 변화량(도),15", "세 시점 평균 변화량(도),15", "편안함(1~5·5가 매우 편함),4", "185,10,15,1,"]) {
+      same(text.split("\r\n").includes(want), true, want);
+    }
+    const lines = headSummaryCsv([s, { ...s, test: true }]).trim().split("\r\n");
+    same([lines.length, lines[2].startsWith("테스트(가짜 데이터),고개 숙임,P1,C,")], [3, true]);
+  }],
+  ["테스트 모드: 가짜 머리 각도가 정답과 같다 (기준 −10°)", () => {
+    for (const t of [0, 12.3, 60, 75]) {
+      near(measureHead(fakeLandmarks(t), FAKE_WIDTH, FAKE_HEIGHT, null, "left").angle, fakeHeadAngle(t), 1e-9);
+    }
+    near(measureHead(fakeLandmarks(3, FAKE_WIDTH, FAKE_HEIGHT, true), FAKE_WIDTH, FAKE_HEIGHT, null, "left").angle, FAKE_HEAD_FRONT, 1e-9);
   }],
 ];
 

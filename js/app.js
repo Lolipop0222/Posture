@@ -1,9 +1,10 @@
 // ============================================================
 // app.js — 화면 동작 (버튼, 측정 진행, 결과 표시)
-// 핵심 계산은 angle.js(목 각도), quadfit.js(2차 곡선), stats.js(통계)에 있다.
+// 핵심 계산은 angle.js(목 각도), head.js(머리 각도), quadfit.js(2차 곡선), stats.js(통계)에 있다.
 // ============================================================
 
-import { measureNeck, MovingAverage, median, SIDE_VIEW_LIMIT, SideLock, upFromTilt } from "./angle.js";
+import { measureNeck, MovingAverage, median, SIDE_VIEW_LIMIT, SideLock, upFromTilt, NECK_POINTS } from "./angle.js";
+import { measureHead, summarizeHead, headCsv, headSummaryCsv, HEAD_POINTS, HEAD_SEC, CONDITIONS } from "./head.js";
 import { fakeLandmarks, drawFakeScene, exampleSessions, FAKE_WIDTH, FAKE_HEIGHT } from "./fake.js";
 import { startTilt, currentTilt, tiltMessage } from "./tilt.js";
 import { evalQuadratic } from "./quadfit.js";
@@ -93,6 +94,7 @@ const testMark = () => (testMode ? { test: true } : {});
 const getSessions = () => loadList("sessions");
 const getStands = () => loadList("stands");
 const getVerify = () => loadList("verify");
+const getHeads = () => loadList("heads"); // 고개 숙임 측정 (다른 측정과 섞이지 않게 따로 둔다)
 
 // ---------------- 화면 전환 ----------------
 
@@ -148,6 +150,7 @@ function go(name) {
   if (name === "session-setup") return openExperimentSetup();
   if (name === "stand-setup") return openStandSetup();
   if (name === "compare") return openCompare();
+  if (name === "head-setup") return openHeadSetup();
   show(name);
 }
 
@@ -181,6 +184,19 @@ const source = {
 // 재는 쪽(왼쪽/오른쪽)은 카메라를 연 뒤 처음 1초 동안 정하고, 측정이 끝날 때까지 유지한다
 const sideLock = new SideLock();
 
+/** 지금 무엇을 재는가: "neck" 목 각도(귀·어깨), "head" 머리 각도(귀·눈) */
+let target = "neck";
+const TARGETS = {
+  neck: { points: NECK_POINTS, measure: measureNeck, parts: "귀와 어깨", partsIs: "귀와 어깨가", sideWarn: "목 각도가 실제보다 작게 나와요" },
+  head: { points: HEAD_POINTS, measure: measureHead, parts: "귀와 눈", partsIs: "귀와 눈이", sideWarn: "머리 각도가 틀어져요" },
+};
+function setTarget(next) {
+  if (next === target) return;
+  target = next;
+  sideLock.points = TARGETS[next].points;
+  sideLock.reset();
+}
+
 const DETECT_EVERY_MS = 100; // 1초에 약 10번 잰다 (배터리·발열을 줄이려고)
 
 function startLoop() {
@@ -207,7 +223,7 @@ function loopTick() {
   let m;
   try {
     landmarks = source.landmarks();
-    m = measureNeck(landmarks, source.width(), source.height(), tilt, sideLock.update(landmarks));
+    m = TARGETS[target].measure(landmarks, source.width(), source.height(), tilt, sideLock.update(landmarks));
   } catch {
     m = { ok: false, reason: "인식 중 오류가 났어요" };
   }
@@ -234,7 +250,7 @@ function showSetupHints(m, t, tiltEl, sideEl) {
   const notSide = ratio != null && ratio > SIDE_VIEW_LIMIT;
   sideEl.hidden = !notSide;
   if (notSide) {
-    sideEl.textContent = "양쪽 어깨가 떨어져 보여요. 카메라가 정면 쪽으로 돌아가 있으면 목 각도가 실제보다 작게 나와요. 카메라를 앉은 사람의 정확히 옆으로 옮겨 주세요.";
+    sideEl.textContent = `양쪽 어깨가 떨어져 보여요. 카메라가 정면 쪽으로 돌아가 있으면 ${TARGETS[target].sideWarn}. 카메라를 앉은 사람의 정확히 옆으로 옮겨 주세요.`;
   }
 }
 
@@ -272,6 +288,7 @@ function drawOverlay(m, landmarks, tilt) {
   ctx.stroke();
 
   if (!m.ok) return;
+  if (m.eye) return drawHead(ctx, m, s);
   // 진짜 수직선 (기울기 보정을 하면 폰이 기운 만큼 기울어져 그려진다)
   const len = Math.hypot(m.ear.x - m.shoulder.x, m.ear.y - m.shoulder.y) * 1.2;
   ctx.lineWidth = 3 * s;
@@ -289,6 +306,28 @@ function drawOverlay(m, landmarks, tilt) {
   ctx.lineTo(m.ear.x, m.ear.y);
   ctx.stroke();
   for (const p of [m.ear, m.shoulder]) drawDot(ctx, p, 8 * s);
+}
+
+/** 고개 숙임: 귀·눈 점, 귀→눈 선(노랑), 귀에서 얼굴 쪽으로 그은 진짜 수평선(흰 점선) */
+function drawHead(ctx, m, s) {
+  const right = { x: -m.up.y, y: m.up.x };
+  const dir = (m.eye.x - m.ear.x) * right.x + (m.eye.y - m.ear.y) * right.y < 0 ? -1 : 1;
+  const len = Math.hypot(m.eye.x - m.ear.x, m.eye.y - m.ear.y) * 1.8;
+  ctx.lineWidth = 3 * s;
+  ctx.setLineDash([6 * s, 4 * s]);
+  ctx.strokeStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(m.ear.x, m.ear.y);
+  ctx.lineTo(m.ear.x + dir * right.x * len, m.ear.y + dir * right.y * len);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineWidth = 3 * s;
+  ctx.strokeStyle = "#ffd400";
+  ctx.beginPath();
+  ctx.moveTo(m.ear.x, m.ear.y);
+  ctx.lineTo(m.eye.x, m.eye.y);
+  ctx.stroke();
+  for (const p of [m.ear, m.eye]) drawDot(ctx, p, 5 * s);
 }
 
 function drawDot(ctx, p, r) {
@@ -442,10 +481,12 @@ function beep() {
 
 let prepOnStart = null;
 
-async function openPrep({ title, instruction, onStart, keepSide = false }) {
+async function openPrep({ title, instruction, onStart, keepSide = false, measure = "neck" }) {
   if (settings.tiltOn && !testMode) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
   prepOnStart = onStart;
+  setTarget(measure);
   if (!keepSide) sideLock.reset();
+  $("prep-parts").textContent = TARGETS[measure].parts;
   $("prep-tilt").textContent = "";
   $("prep-side").hidden = true;
   $("prep-title").textContent = title;
@@ -460,7 +501,7 @@ function watchPrep() {
   $("prep-start").disabled = false;
   const status = $("prep-status");
   frameHandler = (m, now, t) => {
-    status.textContent = detectStatus(m, "귀와 어깨가 인식됐어요. 시작해도 좋아요.");
+    status.textContent = detectStatus(m, `${TARGETS[target].partsIs} 인식됐어요. 시작해도 좋아요.`);
     status.className = `status ${m.ok ? "ok" : "bad"}`;
     showSetupHints(m, t, $("prep-tilt"), $("prep-side"));
   };
@@ -581,13 +622,13 @@ function tiltModeOf(seen) {
   return seen.on ? "mixed" : kinds.sort((a, b) => seen[b] - seen[a])[0];
 }
 
-// ---------------- 바른 자세 재기 (10초) ----------------
+// ---------------- 기준 재기 (10초): 바른 자세 또는 정면 ----------------
 
 const BASELINE_SEC = 10;
 let baselineControl = null; // 실패 화면의 버튼들이 부를 함수들
 
 /**
- * 바르게 앉은 자세를 10초 동안 재서 그 평균을 돌려준다.
+ * 바르게 앉은 자세(목 각도) 또는 정면을 보는 자세(머리 각도)를 10초 동안 재서 그 평균을 돌려준다.
  * @returns {Promise<{angle:number} | {back:true}>} back = 카메라를 다시 맞추러 가기
  */
 function runBaseline() {
@@ -622,10 +663,13 @@ function runBaseline() {
           return done({ angle: round1(angles.reduce((sum, v) => sum + v, 0) / angles.length) });
         }
         const seen = frames ? Math.round((angles.length / frames) * 100) : 0;
-        $("b-fail-text").textContent = `귀와 어깨가 잘 보이지 않아서(측정 가능 ${seen}%) 바른 자세를 재지 못했어요. 카메라 위치를 확인하고 다시 재 주세요.`;
+        $("b-fail-text").textContent = `${TARGETS[target].partsIs} 잘 보이지 않아서(측정 가능 ${seen}%) 기준을 재지 못했어요. 카메라 위치를 확인하고 다시 재 주세요.`;
         $("b-fail").hidden = false;
       }, 200);
     };
+    const head = target === "head";
+    $("b-title").textContent = head ? "정면 기준 재기" : "바른 자세 재기";
+    $("b-guide").textContent = head ? "고개를 들고 정면을 똑바로 바라봐 주세요" : "허리를 펴고 앉아 앞(먼 곳)을 바라봐 주세요";
     baselineControl = { retry: begin, back: () => done({ back: true }) };
     show("baseline");
     wakeOn();
@@ -781,17 +825,18 @@ async function runExperiment(cfg) {
  */
 function recoverDrafts() {
   const found = [];
-  for (const prefix of ["", "test."]) {
-    const draft = store.load(`${prefix}draft`, null);
+  const places = ["", "test."].flatMap((p) => [[`${p}draft`, `${p}sessions`], [`${p}headDraft`, `${p}heads`]]);
+  for (const [draftKey, listKey] of places) {
+    const draft = store.load(draftKey, null);
     if (!draft?.records?.length) continue;
-    const list = store.load(`${prefix}sessions`, []);
+    const list = store.load(listKey, []);
     // 이미 저장된 측정이면(끝난 뒤 닫힌 경우) 또 넣지 않는다
     if (!list.some((s) => s.id === draft.id)) {
       const session = { ...draft, interrupted: true };
-      if (!store.save(`${prefix}sessions`, [session, ...list])) continue;
+      if (!store.save(listKey, [session, ...list])) continue;
       found.push(session);
     }
-    store.save(`${prefix}draft`, null);
+    store.save(draftKey, null);
   }
   return found;
 }
@@ -878,6 +923,193 @@ function downloadSession(s) {
 }
 $("sum-csv").addEventListener("click", () => summarySession && downloadSession(summarySession));
 
+// ---------------- 고개 숙임 측정 ----------------
+
+/** 참여자별 정면 기준: { P1: {base, measuredAt} } */
+const getHeadPeople = () => store.load(keyOf("headPeople"), {});
+const headPersonOf = (code) => (Object.hasOwn(getHeadPeople(), code) ? getHeadPeople()[code] : null);
+const headCode = () => $("g-code").value.trim().toUpperCase();
+const signedDeg = (v) => (v == null ? "–" : `${signed(v)}°`);
+
+function saveHead(session) {
+  const list = getHeads();
+  const at = list.findIndex((x) => x.id === session.id);
+  return saveList("heads", at < 0 ? [session, ...list] : list.map((x, i) => (i === at ? session : x)));
+}
+
+function syncHeadPerson() {
+  const code = headCode();
+  const person = code ? headPersonOf(code) : null;
+  const mine = getHeads().filter((s) => s.code === code);
+  const done = CONDITIONS.filter((c) => mine.some((s) => s.condition === c));
+  $("g-redo-box").hidden = !person;
+  if (!person) $("g-redo").checked = false;
+  $("g-person").textContent = !person
+    ? "처음 측정하는 참여자는 시작하기 전에 정면을 보는 자세를 10초 재요. 이 값이 그 참여자의 기준이 돼요."
+    : `저장된 정면 기준 ${person.base}°를 ${code}의 모든 조건에 써요.${done.length ? ` 이미 잰 조건: ${done.join(", ")}` : ""}`;
+  $("g-redo-warn").hidden = !($("g-redo").checked && mine.length);
+  $("g-redo-warn").textContent = `기준이 바뀌면 ${code}의 이전 측정 ${mine.length}개와 비교하기 어려워요. 꼭 필요할 때만 다시 재 주세요.`;
+}
+$("g-code").addEventListener("input", () => { $("g-redo").checked = false; syncHeadPerson(); });
+$("g-redo").addEventListener("change", syncHeadPerson);
+
+function openHeadSetup() {
+  $("g-redo").checked = false;
+  syncHeadPerson();
+  show("head-setup");
+}
+
+$("form-head").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const code = headCode();
+  if (!code) return;
+  prepareHead({ id: newId(), code, condition: checkedValue("g-cond"), measureBase: !headPersonOf(code) || $("g-redo").checked });
+});
+
+function prepareHead(cfg) {
+  openPrep({
+    title: "카메라 맞추기",
+    instruction: `${cfg.code} · 조건 ${cfg.condition}${cfg.measureBase ? " · 먼저 정면을 10초 봐요" : ""}`,
+    measure: "head",
+    onStart: () => runHead(cfg),
+  });
+}
+
+async function runHead(cfg) {
+  if (cfg.measureBase) {
+    const result = await runBaseline();
+    if (result.back) {
+      wakeOff();
+      return prepareHead(cfg);
+    }
+    store.save(keyOf("headPeople"), { ...getHeadPeople(), [cfg.code]: { base: result.angle, measuredAt: localStamp() } });
+    // 기준을 잰 직후 바로 시작하면 자세를 바꾸는 동안이 기록되므로, 준비할 시간을 준다
+    await waitForReady(cfg);
+  }
+  const { base } = headPersonOf(cfg.code);
+  const toSession = (result) => {
+    // 측정기가 준 [초, 각도, 가능, 초과, 알림, 기울기]에서 필요한 것만 남기고 변화량을 더한다
+    const records = result.records.map(([t, angle, valid, , , tilt]) => [t, angle, angle == null ? null : round1(angle - base), valid, tilt]);
+    return {
+      id: cfg.id, kind: "head", code: cfg.code, condition: cfg.condition, startedAt: result.startedAt, plannedSec: HEAD_SEC, base,
+      ...measureInfo(result), summary: summarizeHead(records, base), comfort: null, records,
+    };
+  };
+  const result = await runMeasurement({
+    durationSec: HEAD_SEC,
+    threshold: Infinity, // 숙임 기준과 알림을 쓰지 않는다
+    alertOn: false,
+    label: `조건 ${cfg.condition}`,
+    onSave: (soFar) => store.save(keyOf("headDraft"), toSession(soFar)),
+  });
+  if (!result.records.length) return show("home");
+  const session = toSession(result);
+  const saved = saveHead(session); // 점수를 넣기 전에 먼저 저장한다
+  if (saved) store.save(keyOf("headDraft"), null);
+  askComfort(session, (scored) => showHead(scored, saved));
+}
+
+/** 기준을 잰 뒤 조건에 맞는 자세를 잡고 "측정 시작"을 누를 때까지 기다린다 */
+function waitForReady(cfg) {
+  return new Promise((resolve) => {
+    openPrep({
+      title: "이제 측정할 차례예요",
+      instruction: `조건 ${cfg.condition}에 맞게 준비하고 시작을 누르세요`,
+      measure: "head",
+      keepSide: true, // 기준을 잰 쪽 그대로 잰다
+      onStart: resolve,
+    });
+  });
+}
+
+let comfortState = null; // { session, score, next }
+function askComfort(session, next) {
+  comfortState = { session, score: null, next };
+  $("e-title").textContent = `${session.code} · 조건 ${session.condition}`;
+  $("e-next").disabled = true;
+  for (const b of $("e-scores").querySelectorAll("button")) b.setAttribute("aria-checked", "false");
+  show("head-score");
+}
+for (const b of $("e-scores").querySelectorAll("button")) {
+  b.setAttribute("role", "radio");
+  b.addEventListener("click", () => {
+    comfortState.score = Number(b.dataset.score);
+    for (const other of $("e-scores").querySelectorAll("button")) other.setAttribute("aria-checked", String(other === b));
+    $("e-next").disabled = false;
+  });
+}
+$("e-next").addEventListener("click", () => {
+  const { session, score, next } = comfortState;
+  const scored = { ...session, comfort: score };
+  saveHead(scored);
+  next(scored);
+});
+
+let shownHead = null;
+function showHead(session, saved = true) {
+  shownHead = session;
+  const m = session.summary;
+  $("q-title").textContent = `${session.code} · 조건 ${session.condition} · ${session.startedAt}`;
+  $("q-tiles").replaceChildren(
+    tile("고개 숙임 (세 시점 평균)", m.meanDelta == null ? "–" : signed(m.meanDelta), m.meanDelta == null ? "" : "°", "정면을 볼 때보다"),
+    tile("편안함", session.comfort ?? "–", session.comfort == null ? "" : "점", "1 매우 불편 ~ 5 매우 편함"),
+    tile("정면 기준", session.base, "°", "머리 각도"),
+    tile("유효 데이터 비율", m.validPct, "%", `전체 ${mmss(m.totalSec)}`),
+  );
+  const row = (cells, cls = "") => el("tr", { class: cls }, cells.map((text) => el("td", { text })));
+  $("q-body").replaceChildren(
+    ...m.points.map((p) => row([`${p.minute}분`, deg(p.angle), signedDeg(p.delta)])),
+    row(["세 값의 평균", "", signedDeg(m.meanDelta)], "total"),
+  );
+  const notes = [];
+  if (m.points.some((p) => p.delta == null)) notes.push("값이 빈 시점은 앞뒤 5초를 끝까지 재지 못했거나 귀·눈이 절반도 안 보였어요. 그래서 평균도 내지 않았어요.");
+  if (m.retry) notes.push("다시 측정 권장: 귀와 눈이 잘 보이게 카메라를 맞추고 다시 재 주세요.");
+  if (!saved) notes.push("이 브라우저에 기록을 저장하지 못했어요. 지금 CSV를 내려받아 주세요.");
+  $("q-note").textContent = notes.join(" ");
+  $("q-note").hidden = !notes.length;
+  show("head-result");
+}
+function downloadHead(s) {
+  download(`${filePrefix(s)}_고개숙임_${fileSafe(s.code, `조건${s.condition}`)}_${stampForFile(s.startedAt)}.csv`, headCsv(s));
+}
+$("q-csv").addEventListener("click", () => shownHead && downloadHead(shownHead));
+
+/** 기록 보기의 고개 숙임 목록 */
+function renderHeads() {
+  const list = getHeads();
+  $("h-heads").replaceChildren(
+    ...list.map((s) => el("li", {}, [
+      el("div", {}, [
+        `${s.code} · 조건 ${s.condition}`, testTag(s),
+        s.interrupted ? el("span", { class: "tag", text: "중간에 끊김" }) : null,
+        s.summary.retry ? el("span", { class: "tag", text: "다시 측정 권장" }) : null,
+      ]),
+      el("div", {
+        class: "meta",
+        text: `${s.startedAt} · 1·2·3분 ${s.summary.points.map((p) => signedDeg(p.delta)).join(", ")} · 평균 ${signedDeg(s.summary.meanDelta)} · 편안함 ${s.comfort ?? "–"}`,
+      }),
+      el("div", { class: "row" }, [
+        el("button", { class: "btn small", type: "button", text: "결과 보기", onclick: () => showHead(s) }),
+        s.comfort == null && el("button", { class: "btn small", type: "button", text: "편안함 점수 넣기", onclick: () => askComfort(s, () => openHistory()) }),
+        el("button", { class: "btn small", type: "button", text: "CSV", onclick: () => downloadHead(s) }),
+        el("button", {
+          class: "btn small danger", type: "button", text: "지우기",
+          onclick: () => {
+            if (!window.confirm("이 기록을 지울까요?")) return;
+            saveList("heads", getHeads().filter((x) => x.id !== s.id));
+            openHistory();
+          },
+        }),
+      ]),
+    ])),
+  );
+  if (!list.length) $("h-heads").append(el("li", { class: "empty", text: "아직 고개 숙임 측정이 없어요." }));
+  $("h-heads-csv").hidden = !list.length;
+}
+$("h-heads-csv").addEventListener("click", () => {
+  download(`${filePrefix(testMark())}_고개숙임_전체요약_${stampForFile(localStamp())}.csv`, headSummaryCsv(getHeads().reverse()));
+});
+
 // ---------------- 정확도 검증 ----------------
 
 const freeze = $("freeze");
@@ -894,6 +1126,7 @@ async function openVerify() {
   if (settings.tiltOn && !testMode) startTilt(); // 버튼을 누른 순간에 불러야 아이폰이 권한을 물을 수 있다
   $("v-tilt").textContent = "";
   $("v-side").hidden = true;
+  setTarget("neck");
   sideLock.reset();
   setLiveAngle(null);
   show("verify");
@@ -1709,6 +1942,8 @@ function openHistory() {
   );
   if (!sessions.length) $("h-sessions").append(el("li", { class: "empty", text: "아직 측정한 기록이 없어요." }));
 
+  renderHeads();
+
   const stands = getStands();
   $("h-stands").replaceChildren(
     ...stands.map((r) =>
@@ -1756,9 +1991,11 @@ $("h-example").addEventListener("click", () => {
   openHistory();
 });
 $("h-clear").addEventListener("click", () => {
-  if (!window.confirm("실험 측정, 참여자별 바른 자세, 각도 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
+  if (!window.confirm("실험 측정, 고개 숙임 측정, 참여자별 기준, 각도 추천 결과를 모두 지울까요? (되돌릴 수 없어요)")) return;
   saveList("sessions", []);
   saveList("stands", []);
+  saveList("heads", []);
+  store.save(keyOf("headPeople"), {});
   store.save(keyOf("people"), {});
   store.save(keyOf("standRun"), null);
   openHistory();
@@ -1776,7 +2013,8 @@ $("opt-test").addEventListener("change", () => {
 
 const recovered = recoverDrafts();
 if (recovered.length) {
-  const list = recovered.map((s) => `${s.code} · ${bookLabel(s)} · ${s.kind === "stand" ? "각도 추천" : alertLabel(s)} (${mmss(s.summary.totalSec)}까지${s.test ? ", 테스트" : ""})`);
+  const what = (s) => (s.kind === "head" ? `고개 숙임 조건 ${s.condition}` : `${bookLabel(s)} · ${s.kind === "stand" ? "각도 추천" : alertLabel(s)}`);
+  const list = recovered.map((s) => `${s.code} · ${what(s)} (${mmss(s.summary.totalSec)}까지${s.test ? ", 테스트" : ""})`);
   $("recovered").textContent = `지난번에 측정 도중 앱이 닫혔어요. 그때까지의 기록을 '기록 보기'에 저장해 두었어요: ${list.join(", ")}`;
   $("recovered").hidden = false;
 }

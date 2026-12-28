@@ -6,6 +6,7 @@
 // ============================================================
 
 import { LM } from "./angle.js";
+import { HEAD_POINTS } from "./head.js";
 import { slouchThreshold, summarizeExperiment } from "./experiment.js";
 
 export const FAKE_WIDTH = 1280;
@@ -14,6 +15,12 @@ export const FAKE_HEIGHT = 720;
 /** 가짜 목 각도의 정답(도): 20초마다 5° → 35° → 5°를 천천히 오간다 */
 export function fakeAngle(tSec) {
   return 20 + 15 * Math.sin((2 * Math.PI * tSec) / 20);
+}
+
+/** 가짜 머리 각도의 정답(도): 100초마다 5° → 25° → 5°. 정면을 볼 때(기준 재기)는 계속 −10° */
+export const FAKE_HEAD_FRONT = -10;
+export function fakeHeadAngle(tSec) {
+  return 15 + 10 * Math.sin((2 * Math.PI * tSec) / 100);
 }
 
 /** "바른 자세 재기" 화면에서 쓰는 가짜 각도: 똑바로 앉은 것처럼 계속 5° */
@@ -46,6 +53,12 @@ export function fakeLandmarks(tSec, width = FAKE_WIDTH, height = FAKE_HEIGHT, up
   put(LM.LEFT_SHOULDER, shoulder, 0.94);
   put(LM.RIGHT_EAR, { x: ear.x + 40, y: ear.y }, rightVis);
   put(LM.RIGHT_SHOULDER, { x: shoulder.x - 20, y: shoulder.y }, 0.9 + 0.06 * Math.sin((2 * Math.PI * tSec) / 7));
+  // 눈: 귀에서 머리 각도만큼 아래로 기울어진 방향 (오른쪽을 보고 있다)
+  const h = ((upright ? FAKE_HEAD_FRONT : fakeHeadAngle(tSec)) * Math.PI) / 180;
+  const face = height * 0.1; // 귀~눈 거리 (픽셀)
+  const eye = { x: ear.x + face * Math.cos(h), y: ear.y + face * Math.sin(h) };
+  put(HEAD_POINTS.left[1], eye, 0.94);
+  put(HEAD_POINTS.right[1], { x: eye.x + 40, y: eye.y + 15 }, 0.9);
   return list;
 }
 
